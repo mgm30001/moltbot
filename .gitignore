@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Sensitive configuration files
+C:\Users\mmg\.clawdbot\moltbot.json
+.clawdbot/moltbot.json
+.env
+.env.local
+
+# Auth and API keys
+*.key
+auth-profiles.json
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Test files (optional)
+test-*.js
+test-*.cjs
+debug-*.cjs
+search-*.cjs
+
+# Build outputs
+dist/
+build/
+out/
