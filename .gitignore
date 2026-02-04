@@ -36,6 +36,12 @@ test-*.js
 test-*.cjs
 debug-*.cjs
 search-*.cjs
+search-*.js
+
+# Database files
+*.db
+*.db-shm
+*.db-wal
 
 # Build outputs
 dist/
