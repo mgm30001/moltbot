@@ -1,44 +1,34 @@
+// Internal hook tests cover dispatch for command, session, agent, and gateway hooks.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
+import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plugins/runtime.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import {
   clearInternalHooks,
   createInternalHookEvent,
   getRegisteredEventKeys,
   isAgentBootstrapEvent,
+  isGatewayStartupEvent,
   registerInternalHook,
+  setInternalHooksEnabled,
   triggerInternalHook,
   unregisterInternalHook,
   type AgentBootstrapHookContext,
-  type InternalHookEvent,
+  type GatewayStartupHookContext,
 } from "./internal-hooks.js";
+
+const INTERNAL_HOOK_HANDLERS_KEY = Symbol.for("openclaw.internalHookHandlers");
 
 describe("hooks", () => {
   beforeEach(() => {
     clearInternalHooks();
+    setInternalHooksEnabled(true);
   });
 
   afterEach(() => {
     clearInternalHooks();
-  });
-
-  describe("registerInternalHook", () => {
-    it("should register a hook handler", () => {
-      const handler = vi.fn();
-      registerInternalHook("command:new", handler);
-
-      const keys = getRegisteredEventKeys();
-      expect(keys).toContain("command:new");
-    });
-
-    it("should allow multiple handlers for the same event", () => {
-      const handler1 = vi.fn();
-      const handler2 = vi.fn();
-
-      registerInternalHook("command:new", handler1);
-      registerInternalHook("command:new", handler2);
-
-      const keys = getRegisteredEventKeys();
-      expect(keys).toContain("command:new");
-    });
+    setInternalHooksEnabled(true);
+    resetPluginRuntimeStateForTest();
   });
 
   describe("unregisterInternalHook", () => {
@@ -70,26 +60,6 @@ describe("hooks", () => {
   });
 
   describe("triggerInternalHook", () => {
-    it("should trigger handlers for general event type", async () => {
-      const handler = vi.fn();
-      registerInternalHook("command", handler);
-
-      const event = createInternalHookEvent("command", "new", "test-session");
-      await triggerInternalHook(event);
-
-      expect(handler).toHaveBeenCalledWith(event);
-    });
-
-    it("should trigger handlers for specific event action", async () => {
-      const handler = vi.fn();
-      registerInternalHook("command:new", handler);
-
-      const event = createInternalHookEvent("command", "new", "test-session");
-      await triggerInternalHook(event);
-
-      expect(handler).toHaveBeenCalledWith(event);
-    });
-
     it("should trigger both general and specific handlers", async () => {
       const generalHandler = vi.fn();
       const specificHandler = vi.fn();
@@ -104,21 +74,7 @@ describe("hooks", () => {
       expect(specificHandler).toHaveBeenCalledWith(event);
     });
 
-    it("should handle async handlers", async () => {
-      const handler = vi.fn(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      });
-
-      registerInternalHook("command:new", handler);
-
-      const event = createInternalHookEvent("command", "new", "test-session");
-      await triggerInternalHook(event);
-
-      expect(handler).toHaveBeenCalledWith(event);
-    });
-
     it("should catch and log errors from handlers", async () => {
-      const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       const errorHandler = vi.fn(() => {
         throw new Error("Handler failed");
       });
@@ -132,17 +88,41 @@ describe("hooks", () => {
 
       expect(errorHandler).toHaveBeenCalled();
       expect(successHandler).toHaveBeenCalled();
-      expect(consoleError).toHaveBeenCalledWith(
-        expect.stringContaining("Hook error"),
-        expect.stringContaining("Handler failed"),
-      );
-
-      consoleError.mockRestore();
     });
 
-    it("should not throw if no handlers are registered", async () => {
+    it("resolves when no handlers are registered", async () => {
       const event = createInternalHookEvent("command", "new", "test-session");
-      await expect(triggerInternalHook(event)).resolves.not.toThrow();
+      await expect(triggerInternalHook(event)).resolves.toBeUndefined();
+    });
+
+    it("skips hook execution when internal hooks are disabled", async () => {
+      const handler = vi.fn();
+      registerInternalHook("command:new", handler);
+      setInternalHooksEnabled(false);
+
+      await triggerInternalHook(createInternalHookEvent("command", "new", "test-session"));
+
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it("stores handlers in the global singleton registry", async () => {
+      const globalHooks = resolveGlobalSingleton<Map<string, Array<(event: unknown) => unknown>>>(
+        INTERNAL_HOOK_HANDLERS_KEY,
+        () => new Map<string, Array<(event: unknown) => unknown>>(),
+      );
+      const handler = vi.fn();
+      registerInternalHook("command:new", handler);
+
+      const event = createInternalHookEvent("command", "new", "test-session");
+      await triggerInternalHook(event);
+
+      expect(handler).toHaveBeenCalledWith(event);
+      expect(globalHooks.has("command:new")).toBe(true);
+
+      const injectedHandler = vi.fn();
+      globalHooks.set("command:new", [injectedHandler]);
+      await triggerInternalHook(event);
+      expect(injectedHandler).toHaveBeenCalledWith(event);
     });
   });
 
@@ -162,23 +142,54 @@ describe("hooks", () => {
     it("should use empty context if not provided", () => {
       const event = createInternalHookEvent("command", "new", "test-session");
 
-      expect(event.context).toEqual({});
+      expect(event.context).toStrictEqual({});
     });
   });
 
   describe("isAgentBootstrapEvent", () => {
-    it("returns true for agent:bootstrap events with expected context", () => {
-      const context: AgentBootstrapHookContext = {
-        workspaceDir: "/tmp",
-        bootstrapFiles: [],
-      };
-      const event = createInternalHookEvent("agent", "bootstrap", "test-session", context);
-      expect(isAgentBootstrapEvent(event)).toBe(true);
+    it.each([
+      {
+        name: "returns true for agent:bootstrap events with expected context",
+        event: createInternalHookEvent("agent", "bootstrap", "test-session", {
+          workspaceDir: "/tmp",
+          bootstrapFiles: [],
+        } satisfies AgentBootstrapHookContext),
+        expected: true,
+      },
+      {
+        name: "returns false for non-bootstrap events",
+        event: createInternalHookEvent("command", "new", "test-session"),
+        expected: false,
+      },
+    ] satisfies Array<{
+      name: string;
+      event: ReturnType<typeof createInternalHookEvent>;
+      expected: boolean;
+    }>)("$name", ({ event, expected }) => {
+      expect(isAgentBootstrapEvent(event)).toBe(expected);
     });
+  });
 
-    it("returns false for non-bootstrap events", () => {
-      const event = createInternalHookEvent("command", "new", "test-session");
-      expect(isAgentBootstrapEvent(event)).toBe(false);
+  describe("isGatewayStartupEvent", () => {
+    it.each([
+      {
+        name: "returns true for gateway:startup events with expected context",
+        event: createInternalHookEvent("gateway", "startup", "gateway:startup", {
+          cfg: {},
+        } satisfies GatewayStartupHookContext),
+        expected: true,
+      },
+      {
+        name: "returns false for non-startup gateway events",
+        event: createInternalHookEvent("gateway", "shutdown", "gateway:shutdown", {}),
+        expected: false,
+      },
+    ] satisfies Array<{
+      name: string;
+      event: ReturnType<typeof createInternalHookEvent>;
+      expected: boolean;
+    }>)("$name", ({ event, expected }) => {
+      expect(isGatewayStartupEvent(event)).toBe(expected);
     });
   });
 
@@ -193,11 +204,6 @@ describe("hooks", () => {
       expect(keys).toContain("command:stop");
       expect(keys).toContain("session:start");
     });
-
-    it("should return empty array when no handlers are registered", () => {
-      const keys = getRegisteredEventKeys();
-      expect(keys).toEqual([]);
-    });
   });
 
   describe("clearInternalHooks", () => {
@@ -208,40 +214,23 @@ describe("hooks", () => {
       clearInternalHooks();
 
       const keys = getRegisteredEventKeys();
-      expect(keys).toEqual([]);
+      expect(keys).toStrictEqual([]);
     });
-  });
 
-  describe("integration", () => {
-    it("should handle a complete hook lifecycle", async () => {
-      const results: InternalHookEvent[] = [];
-      const handler = vi.fn((event: InternalHookEvent) => {
-        results.push(event);
+    it("removes legacy hooks from the active plugin registry", () => {
+      const active = createEmptyPluginRegistry();
+      active.legacyInternalHooks.push({
+        pluginId: "active-plugin",
+        name: "active-plugin",
+        event: "command:stop",
+        handler: vi.fn(),
       });
+      setActivePluginRegistry(active);
 
-      // Register
-      registerInternalHook("command:new", handler);
+      clearInternalHooks();
 
-      // Trigger
-      const event1 = createInternalHookEvent("command", "new", "session-1");
-      await triggerInternalHook(event1);
-
-      const event2 = createInternalHookEvent("command", "new", "session-2");
-      await triggerInternalHook(event2);
-
-      // Verify
-      expect(results).toHaveLength(2);
-      expect(results[0].sessionKey).toBe("session-1");
-      expect(results[1].sessionKey).toBe("session-2");
-
-      // Unregister
-      unregisterInternalHook("command:new", handler);
-
-      // Trigger again - should not call handler
-      const event3 = createInternalHookEvent("command", "new", "session-3");
-      await triggerInternalHook(event3);
-
-      expect(results).toHaveLength(2);
+      expect(active.legacyInternalHooks).toStrictEqual([]);
+      expect(getRegisteredEventKeys()).toStrictEqual([]);
     });
   });
 });

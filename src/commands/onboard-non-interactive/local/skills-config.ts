@@ -1,18 +1,23 @@
-import type { MoltbotConfig } from "../../../config/config.js";
+import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import type { RuntimeEnv } from "../../../runtime.js";
-import type { OnboardOptions } from "../../onboard-types.js";
+import { isNodeManagerChoice, type OnboardOptions } from "../../onboard-types.js";
 
+/** Applies the non-interactive skills install options to the pending config. */
 export function applyNonInteractiveSkillsConfig(params: {
-  nextConfig: MoltbotConfig;
+  nextConfig: OpenClawConfig;
   opts: OnboardOptions;
   runtime: RuntimeEnv;
 }) {
   const { nextConfig, opts, runtime } = params;
-  if (opts.skipSkills) return nextConfig;
+  if (opts.skipSkills) {
+    // Preserve existing skill install config when the operator opted out of the
+    // skills setup phase for this non-interactive run.
+    return nextConfig;
+  }
 
-  const nodeManager = opts.nodeManager ?? "npm";
-  if (!["npm", "pnpm", "bun"].includes(nodeManager)) {
-    runtime.error("Invalid --node-manager (use npm, pnpm, or bun)");
+  const nodeManager = opts.nodeManager;
+  if (nodeManager !== undefined && !isNodeManagerChoice(nodeManager)) {
+    runtime.error('Invalid --node-manager. Use "npm", "pnpm", or "bun".');
     runtime.exit(1);
     return nextConfig;
   }
@@ -22,7 +27,7 @@ export function applyNonInteractiveSkillsConfig(params: {
       ...nextConfig.skills,
       install: {
         ...nextConfig.skills?.install,
-        nodeManager,
+        nodeManager: nodeManager ?? nextConfig.skills?.install?.nodeManager ?? "npm",
       },
     },
   };

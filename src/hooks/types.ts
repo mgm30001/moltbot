@@ -1,3 +1,5 @@
+import type { RequirementRemote, RequirementsMetadata } from "../shared/requirements.js";
+
 export type HookInstallSpec = {
   id?: string;
   kind: "bundled" | "npm" | "git";
@@ -7,7 +9,7 @@ export type HookInstallSpec = {
   bins?: string[];
 };
 
-export type MoltbotHookMetadata = {
+export type OpenClawHookMetadata = RequirementsMetadata & {
   always?: boolean;
   hookKey?: string;
   emoji?: string;
@@ -16,13 +18,6 @@ export type MoltbotHookMetadata = {
   events: string[];
   /** Optional export name (default: "default") */
   export?: string;
-  os?: string[];
-  requires?: {
-    bins?: string[];
-    anyBins?: string[];
-    env?: string[];
-    config?: string[];
-  };
   install?: HookInstallSpec[];
 };
 
@@ -35,7 +30,7 @@ export type ParsedHookFrontmatter = Record<string, string>;
 export type Hook = {
   name: string;
   description: string;
-  source: "moltbot-bundled" | "moltbot-managed" | "moltbot-workspace" | "moltbot-plugin";
+  source: "openclaw-bundled" | "openclaw-managed" | "openclaw-workspace" | "openclaw-plugin";
   pluginId?: string;
   filePath: string; // Path to HOOK.md
   baseDir: string; // Directory containing hook
@@ -47,21 +42,14 @@ export type HookSource = Hook["source"];
 export type HookEntry = {
   hook: Hook;
   frontmatter: ParsedHookFrontmatter;
-  metadata?: MoltbotHookMetadata;
+  metadata?: OpenClawHookMetadata;
   invocation?: HookInvocationPolicy;
 };
 
-export type HookEligibilityContext = {
-  remote?: {
-    platforms: string[];
-    hasBin: (bin: string) => boolean;
-    hasAnyBin: (bins: string[]) => boolean;
-    note?: string;
-  };
+export type HookPolicyEntry = Pick<HookEntry, "metadata"> & {
+  hook: Pick<Hook, "name" | "source">;
 };
 
-export type HookSnapshot = {
-  hooks: Array<{ name: string; events: string[] }>;
-  resolvedHooks?: Hook[];
-  version?: number;
+export type HookEligibilityContext = {
+  remote?: Required<RequirementRemote> & { note?: string };
 };

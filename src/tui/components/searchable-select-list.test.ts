@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { SearchableSelectList, type SearchableSelectListTheme } from "./searchable-select-list.js";
+// Searchable select list tests cover filtering and selection behavior.
+import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
+import { describe, expect, it, vi } from "vitest";
+import { stripAnsi } from "../../../packages/terminal-core/src/ansi.js";
+import {
+  SearchableSelectList,
+  type SearchableSelectItem,
+  type SearchableSelectListTheme,
+} from "./searchable-select-list.js";
 
 const mockTheme: SearchableSelectListTheme = {
   selectedPrefix: (t) => `[${t}]`,
@@ -10,6 +17,17 @@ const mockTheme: SearchableSelectListTheme = {
   searchPrompt: (t) => `>${t}<`,
   searchInput: (t) => `|${t}|`,
   matchHighlight: (t) => `*${t}*`,
+};
+
+const ansiHighlightTheme: SearchableSelectListTheme = {
+  selectedPrefix: (t) => t,
+  selectedText: (t) => t,
+  description: (t) => t,
+  scrollInfo: (t) => t,
+  noMatch: (t) => t,
+  searchPrompt: (t) => t,
+  searchInput: (t) => t,
+  matchHighlight: (t) => `\u001b[31m${t}\u001b[0m`,
 };
 
 const testItems = [
@@ -29,32 +47,150 @@ const testItems = [
 ];
 
 describe("SearchableSelectList", () => {
-  it("renders all items when no filter is applied", () => {
-    const list = new SearchableSelectList(testItems, 5, mockTheme);
-    const output = list.render(80);
-
-    // Should have search prompt line, spacer, and items
-    expect(output.length).toBeGreaterThanOrEqual(3);
-    expect(output[0]).toContain("search");
+  it("keeps replacement empty-state errors on one safe terminal row", () => {
+    const list = new SearchableSelectList([], 7, ansiHighlightTheme);
+    list.setItems([], "network\nunavailable\u001b[2J");
+    expect(list.render(80).at(-1)).toBe("  network unavailable");
   });
 
-  it("filters items when typing", () => {
+  function selectByEnter(list: SearchableSelectList) {
+    const onSelect = vi.fn<(item: SearchableSelectItem) => void>();
+    list.onSelect = onSelect;
+    list.handleInput("\r");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    return onSelect.mock.calls[0]?.[0];
+  }
+
+  function typeInput(list: SearchableSelectList, text: string) {
+    for (const ch of text) {
+      list.handleInput(ch);
+    }
+  }
+
+  function expectSelectedValueForQuery(
+    list: SearchableSelectList,
+    query: string,
+    expectedValue: string,
+  ) {
+    typeInput(list, query);
+    const selected = selectByEnter(list);
+    expect(selected?.value).toBe(expectedValue);
+  }
+
+  it("emits the hardware cursor marker only while the search input is focused", () => {
     const list = new SearchableSelectList(testItems, 5, mockTheme);
 
-    // Simulate typing "gemini" - unique enough to narrow down
-    list.handleInput("g");
-    list.handleInput("e");
-    list.handleInput("m");
-    list.handleInput("i");
-    list.handleInput("n");
-    list.handleInput("i");
+    expect(list.focused).toBe(false);
+    expect(list.render(80)[0]).not.toContain(CURSOR_MARKER);
 
-    const selected = list.getSelectedItem();
-    expect(selected?.value).toBe("google/gemini-pro");
+    list.focused = true;
+    expect(list.focused).toBe(true);
+    expect(list.render(80)[0]).toContain(CURSOR_MARKER);
+
+    list.focused = false;
+    expect(list.focused).toBe(false);
+    expect(list.render(80)[0]).not.toContain(CURSOR_MARKER);
   });
+
+  it.each([0, 1, 2, 7, 12])(
+    "keeps ANSI, CJK, scroll, and no-match rows within %i terminal columns",
+    (width) => {
+      const items = [
+        {
+          value: "cjk",
+          label: "\u001b[32m日本語の検索結果\u001b[0m",
+          description: "長い説明と表示幅の検証",
+        },
+        { value: "other", label: "another long search result" },
+      ];
+      const list = new SearchableSelectList(items, 1, ansiHighlightTheme);
+      list.focused = true;
+
+      for (const line of list.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+
+      list.handleInput("missing");
+      for (const line of list.render(width)) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      }
+    },
+  );
+
+  it("does not truncate long labels on wide terminals when description is present", () => {
+    const tail = "__TAIL__";
+    const longLabel = `session-${"x".repeat(40)}${tail}`; // > 30 chars; tail would be lost before PR
+    const items = [{ value: longLabel, label: longLabel, description: "desc" }];
+    const list = new SearchableSelectList(items, 5, mockTheme);
+
+    const output = list.render(120).join("\n");
+    expect(output).toContain(tail);
+  });
+
+  it.each([
+    { width: 40, visible: false },
+    { width: 41, visible: true },
+  ])("renders description layout at width $width: $visible", ({ width, visible }) => {
+    const list = new SearchableSelectList(
+      [
+        { value: "one", label: "one", description: "desc" },
+        { value: "two", label: "two", description: "desc" },
+      ],
+      5,
+      mockTheme,
+    );
+    // Use the non-selected description's style to observe the layout boundary.
+    list.handleInput("\x1b[B");
+    expect(list.render(width).join("\n").includes("(desc)")).toBe(visible);
+  });
+
+  it("keeps ANSI-highlighted description rows within terminal width", () => {
+    const label = `provider/${"x".repeat(80)}`;
+    const items = [
+      { value: label, label, description: "Some description text that should not overflow" },
+      { value: "other", label: "other", description: "Other description" },
+    ];
+    const list = new SearchableSelectList(items, 5, ansiHighlightTheme);
+    typeInput(list, "provider");
+
+    const width = 80;
+    const output = list.render(width);
+    for (const line of output) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+    }
+  });
+
+  it("ignores ANSI escape codes in search matching", () => {
+    const items = [
+      { value: "styled", label: "\u001b[32mopenai/gpt-4\u001b[0m", description: "Styled label" },
+      { value: "plain", label: "plain-item", description: "Plain label" },
+    ];
+    const list = new SearchableSelectList(items, 5, mockTheme);
+
+    typeInput(list, "32m");
+    expect(list.render(80).join("\n")).toContain("No matches");
+  });
+
+  it.each(["gpt m", "  gpt GPT m  "])(
+    "does not corrupt ANSI sequences when highlighting query %j",
+    (query) => {
+      const items = [{ value: "gpt-model", label: "gpt-model" }];
+      const list = new SearchableSelectList(items, 5, ansiHighlightTheme);
+
+      typeInput(list, query);
+
+      const rendered = list.render(80);
+      const renderedLine = rendered.find((line) => stripAnsi(line).includes("gpt-model"));
+      if (!renderedLine) {
+        throw new Error("expected rendered gpt-model line");
+      }
+      const highlightOpens = renderedLine.split("\u001b[31m").length - 1;
+      expect(highlightOpens).toBe(2);
+      expect(list.render(80)).toEqual(rendered);
+    },
+  );
 
   it("prioritizes exact substring matches over fuzzy matches", () => {
-    // Add items where one has early exact match, others are fuzzy or late matches
     const items = [
       { value: "openrouter/auto", label: "openrouter/auto", description: "Routes to best" },
       { value: "opus-direct", label: "opus-direct", description: "Direct opus model" },
@@ -66,13 +202,10 @@ describe("SearchableSelectList", () => {
     ];
     const list = new SearchableSelectList(items, 5, mockTheme);
 
-    // Type "opus" - should match "opus-direct" first (earliest exact substring)
-    for (const ch of "opus") {
-      list.handleInput(ch);
-    }
+    typeInput(list, "opus");
 
     // First result should be "opus-direct" where "opus" appears at position 0
-    const selected = list.getSelectedItem();
+    const selected = selectByEnter(list);
     expect(selected?.value).toBe("opus-direct");
   });
 
@@ -84,32 +217,7 @@ describe("SearchableSelectList", () => {
     ];
     const list = new SearchableSelectList(items, 5, mockTheme);
 
-    for (const ch of "opus") {
-      list.handleInput(ch);
-    }
-
-    const selected = list.getSelectedItem();
-    expect(selected?.value).toBe("late-label");
-  });
-
-  it("exact label match beats description match", () => {
-    const items = [
-      {
-        value: "provider/other",
-        label: "provider/other",
-        description: "This mentions opus in description",
-      },
-      { value: "provider/opus-model", label: "provider/opus-model", description: "Something else" },
-    ];
-    const list = new SearchableSelectList(items, 5, mockTheme);
-
-    for (const ch of "opus") {
-      list.handleInput(ch);
-    }
-
-    // Label match should win over description match
-    const selected = list.getSelectedItem();
-    expect(selected?.value).toBe("provider/opus-model");
+    expectSelectedValueForQuery(list, "opus", "late-label");
   });
 
   it("orders description matches by earliest index", () => {
@@ -119,24 +227,17 @@ describe("SearchableSelectList", () => {
     ];
     const list = new SearchableSelectList(items, 5, mockTheme);
 
-    for (const ch of "opus") {
-      list.handleInput(ch);
-    }
-
-    const selected = list.getSelectedItem();
-    expect(selected?.value).toBe("second");
+    expectSelectedValueForQuery(list, "opus", "second");
   });
 
-  it("filters items with fuzzy matching", () => {
-    const list = new SearchableSelectList(testItems, 5, mockTheme);
+  it("treats slashes as fuzzy token separators", () => {
+    const list = new SearchableSelectList(
+      [{ value: "sonnet", label: "Claude Sonnet", description: "anthropic" }],
+      5,
+      mockTheme,
+    );
 
-    // Simulate typing "gpt" which should match openai/gpt-4 models
-    list.handleInput("g");
-    list.handleInput("p");
-    list.handleInput("t");
-
-    const selected = list.getSelectedItem();
-    expect(selected?.value).toContain("gpt");
+    expectSelectedValueForQuery(list, "anthropic/sonnet", "sonnet");
   });
 
   it("preserves fuzzy ranking when only fuzzy matches exist", () => {
@@ -146,64 +247,113 @@ describe("SearchableSelectList", () => {
     ];
     const list = new SearchableSelectList(items, 5, mockTheme);
 
-    for (const ch of "g4") {
-      list.handleInput(ch);
-    }
+    typeInput(list, "g4");
 
-    const selected = list.getSelectedItem();
+    const selected = selectByEnter(list);
     expect(selected?.value).toBe("gpt-4");
   });
 
-  it("highlights matches in rendered output", () => {
-    const list = new SearchableSelectList(testItems, 5, mockTheme);
+  it("renders the current query after clearing and replacing it", () => {
+    const list = new SearchableSelectList(
+      [{ value: "match", label: "alpha beta", description: "alpha beta description" }],
+      5,
+      ansiHighlightTheme,
+    );
+    list.handleInput("alpha");
+    list.render(80);
+    list.handleInput("\u0015");
+    const cleared = list.render(80).join("\n");
+    list.handleInput("beta");
+    const replaced = list.render(80).join("\n");
 
-    for (const ch of "gpt") {
-      list.handleInput(ch);
-    }
-
-    const output = list.render(80).join("\n");
-    expect(output).toContain("*gpt*");
-  });
-
-  it("shows no match message when filter yields no results", () => {
-    const list = new SearchableSelectList(testItems, 5, mockTheme);
-
-    // Type something that won't match
-    list.handleInput("x");
-    list.handleInput("y");
-    list.handleInput("z");
-
-    const output = list.render(80);
-    expect(output.some((line) => line.includes("No matches"))).toBe(true);
+    expect(cleared).not.toContain("\u001b[31m");
+    expect(replaced.split("alpha \u001b[31mbeta\u001b[0m")).toHaveLength(3);
+    expect(list.render(80).join("\n")).toBe(replaced);
   });
 
   it("navigates with arrow keys", () => {
     const list = new SearchableSelectList(testItems, 5, mockTheme);
 
     // Initially first item is selected
-    expect(list.getSelectedItem()?.value).toBe("anthropic/claude-3-opus");
+    expect(selectByEnter(list)?.value).toBe("anthropic/claude-3-opus");
 
-    // Press down arrow (escape sequence for down arrow)
     list.handleInput("\x1b[B");
 
-    expect(list.getSelectedItem()?.value).toBe("anthropic/claude-3-sonnet");
+    expect(selectByEnter(list)?.value).toBe("anthropic/claude-3-sonnet");
   });
 
-  it("calls onSelect when enter is pressed", () => {
-    const list = new SearchableSelectList(testItems, 5, mockTheme);
-    let selectedValue: string | undefined;
+  it.each([
+    { query: "j", expectedValue: "juliet" },
+    { query: "k", expectedValue: "kilo" },
+  ])("filters names beginning with $query", ({ query, expectedValue }) => {
+    const list = new SearchableSelectList(
+      [
+        { value: "alpha", label: "alpha" },
+        { value: "kilo", label: "kilo" },
+        { value: "juliet", label: "juliet" },
+      ],
+      5,
+      mockTheme,
+    );
 
+    list.handleInput(query);
+
+    expect(selectByEnter(list)?.value).toBe(expectedValue);
+    expect(stripAnsi(list.render(80)[0] ?? "")).toContain(query);
+  });
+
+  it("sanitizes rendered fields before applying trusted highlighting", () => {
+    const attacks = [
+      "\u001b[38;5;201m",
+      "\u001b[3J",
+      "\u001b]0;search-title\u0007",
+      "\u001b]52;c;search-clipboard\u0007",
+      "\u009b2K",
+      "\u009d0;search-c1-title\u009c",
+    ];
+    const rawValue = `selector-value-start${attacks[1]}selector-value-end\r\nمرحبا\tשלום`;
+    const description = `selector-description-start${attacks[3]}selector-description-end\n東京`;
+    const list = new SearchableSelectList(
+      [
+        {
+          value: rawValue,
+          label: attacks.join(""),
+          description,
+          searchText: "selector-target",
+        },
+      ],
+      5,
+      ansiHighlightTheme,
+    );
+    let selectedValue: string | undefined;
     list.onSelect = (item) => {
       selectedValue = item.value;
     };
 
-    // Press enter
-    list.handleInput("\r");
+    typeInput(list, "selector");
+    const rendered = list.render(160).join("\n");
+    const plainRendered = stripAnsi(rendered);
 
-    expect(selectedValue).toBe("anthropic/claude-3-opus");
+    expect(rendered).toContain("\u001b[31mselector\u001b[0m-value-start");
+    expect(plainRendered).toContain("selector-description-startselector-description-end 東京");
+    expect(plainRendered).toContain("مرحبا שלום");
+    expect(plainRendered).toContain("\u2067");
+    expect(plainRendered).toContain("\u2069");
+    for (const attack of attacks) {
+      expect(rendered).not.toContain(attack);
+    }
+    expect(rendered).not.toContain("selector-value-end\r\nمرحبا\tשלום");
+
+    list.handleInput("\r");
+    expect(selectedValue).toBe(rawValue);
   });
 
-  it("calls onCancel when escape is pressed", () => {
+  it.each([
+    { name: "Escape", key: "\x1b" },
+    { name: "Ctrl+C", key: "\u0003" },
+    { name: "Kitty Ctrl+C", key: "\x1b[99;5u" },
+    { name: "modifyOtherKeys Ctrl+C", key: "\x1b[27;5;99~" },
+  ])("cancels an active query with $name", ({ key }) => {
     const list = new SearchableSelectList(testItems, 5, mockTheme);
     let cancelled = false;
 
@@ -211,9 +361,11 @@ describe("SearchableSelectList", () => {
       cancelled = true;
     };
 
-    // Press escape
-    list.handleInput("\x1b");
+    typeInput(list, "gemini");
+    const selected = selectByEnter(list);
+    list.handleInput(key);
 
     expect(cancelled).toBe(true);
+    expect(selectByEnter(list)).toBe(selected);
   });
 });

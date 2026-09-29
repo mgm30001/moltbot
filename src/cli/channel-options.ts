@@ -1,31 +1,24 @@
-import { listChannelPluginCatalogEntries } from "../channels/plugins/catalog.js";
-import { CHAT_CHANNEL_ORDER } from "../channels/registry.js";
-import { listChannelPlugins } from "../channels/plugins/index.js";
-import { isTruthyEnvValue } from "../infra/env.js";
-import { ensurePluginRegistryLoaded } from "./plugin-registry.js";
-
-function dedupe(values: string[]): string[] {
-  const seen = new Set<string>();
-  const resolved: string[] = [];
-  for (const value of values) {
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    resolved.push(value);
-  }
-  return resolved;
-}
+// CLI channel option formatter backed by generated startup metadata when available.
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import { readCliStartupMetadata } from "./startup-metadata.js";
 
 export function resolveCliChannelOptions(): string[] {
-  const catalog = listChannelPluginCatalogEntries().map((entry) => entry.id);
-  const base = dedupe([...CHAT_CHANNEL_ORDER, ...catalog]);
-  if (isTruthyEnvValue(process.env.CLAWDBOT_EAGER_CHANNEL_OPTIONS)) {
-    ensurePluginRegistryLoaded();
-    const pluginIds = listChannelPlugins().map((plugin) => plugin.id);
-    return dedupe([...base, ...pluginIds]);
+  try {
+    const parsed = readCliStartupMetadata(import.meta.url) as { channelOptions?: unknown } | null;
+    if (parsed && Array.isArray(parsed.channelOptions)) {
+      return uniqueStrings(
+        parsed.channelOptions.filter(
+          (value): value is string => typeof value === "string" && Boolean(value),
+        ),
+      );
+    }
+  } catch {
+    // Source checkouts may not have generated startup metadata yet.
   }
-  return base;
+  return [];
 }
 
 export function formatCliChannelOptions(extra: string[] = []): string {
-  return [...extra, ...resolveCliChannelOptions()].join("|");
+  const options = [...extra, ...resolveCliChannelOptions()];
+  return options.length > 0 ? options.join("|") : "channel";
 }

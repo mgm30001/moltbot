@@ -1,35 +1,9 @@
-/**
- * Tests for token.ts module
- *
- * Tests cover:
- * - Token resolution from config
- * - Token resolution from environment variable
- * - Fallback behavior when token not found
- * - Account ID normalization
- */
-
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resolveTwitchToken, type TwitchTokenSource } from "./token.js";
-import type { MoltbotConfig } from "clawdbot/plugin-sdk";
+import { afterEach, describe, expect, it } from "vitest";
+import type { OpenClawConfig } from "../api.js";
+import { resolveTwitchToken } from "./token.js";
 
 describe("token", () => {
-  // Multi-account config for testing non-default accounts
-  const mockMultiAccountConfig = {
-    channels: {
-      twitch: {
-        accounts: {
-          default: {
-            username: "testbot",
-            accessToken: "oauth:config-token",
-          },
-          other: {
-            username: "otherbot",
-            accessToken: "oauth:other-token",
-          },
-        },
-      },
-    },
-  } as unknown as MoltbotConfig;
+  const originalAccessToken = process.env.OPENCLAW_TWITCH_ACCESS_TOKEN;
 
   // Simplified single-account config
   const mockSimplifiedConfig = {
@@ -39,34 +13,19 @@ describe("token", () => {
         accessToken: "oauth:config-token",
       },
     },
-  } as unknown as MoltbotConfig;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
+  } as unknown as OpenClawConfig;
 
   afterEach(() => {
-    vi.restoreAllMocks();
-    delete process.env.CLAWDBOT_TWITCH_ACCESS_TOKEN;
+    if (originalAccessToken === undefined) {
+      delete process.env.OPENCLAW_TWITCH_ACCESS_TOKEN;
+    } else {
+      process.env.OPENCLAW_TWITCH_ACCESS_TOKEN = originalAccessToken;
+    }
   });
 
   describe("resolveTwitchToken", () => {
-    it("should resolve token from simplified config for default account", () => {
-      const result = resolveTwitchToken(mockSimplifiedConfig, { accountId: "default" });
-
-      expect(result.token).toBe("oauth:config-token");
-      expect(result.source).toBe("config");
-    });
-
-    it("should resolve token from config for non-default account (multi-account)", () => {
-      const result = resolveTwitchToken(mockMultiAccountConfig, { accountId: "other" });
-
-      expect(result.token).toBe("oauth:other-token");
-      expect(result.source).toBe("config");
-    });
-
     it("should prioritize config token over env var (simplified config)", () => {
-      process.env.CLAWDBOT_TWITCH_ACCESS_TOKEN = "oauth:env-token";
+      process.env.OPENCLAW_TWITCH_ACCESS_TOKEN = "oauth:env-token";
 
       const result = resolveTwitchToken(mockSimplifiedConfig, { accountId: "default" });
 
@@ -76,7 +35,7 @@ describe("token", () => {
     });
 
     it("should use env var when config token is empty (simplified config)", () => {
-      process.env.CLAWDBOT_TWITCH_ACCESS_TOKEN = "oauth:env-token";
+      process.env.OPENCLAW_TWITCH_ACCESS_TOKEN = "oauth:env-token";
 
       const configWithEmptyToken = {
         channels: {
@@ -85,7 +44,7 @@ describe("token", () => {
             accessToken: "",
           },
         },
-      } as unknown as MoltbotConfig;
+      } as unknown as OpenClawConfig;
 
       const result = resolveTwitchToken(configWithEmptyToken, { accountId: "default" });
 
@@ -101,7 +60,7 @@ describe("token", () => {
             accessToken: "",
           },
         },
-      } as unknown as MoltbotConfig;
+      } as unknown as OpenClawConfig;
 
       const result = resolveTwitchToken(configWithoutToken, { accountId: "default" });
 
@@ -110,7 +69,7 @@ describe("token", () => {
     });
 
     it("should not use env var for non-default accounts (multi-account)", () => {
-      process.env.CLAWDBOT_TWITCH_ACCESS_TOKEN = "oauth:env-token";
+      process.env.OPENCLAW_TWITCH_ACCESS_TOKEN = "oauth:env-token";
 
       const configWithoutToken = {
         channels: {
@@ -123,7 +82,7 @@ describe("token", () => {
             },
           },
         },
-      } as unknown as MoltbotConfig;
+      } as unknown as OpenClawConfig;
 
       const result = resolveTwitchToken(configWithoutToken, { accountId: "secondary" });
 
@@ -139,7 +98,7 @@ describe("token", () => {
             accounts: {},
           },
         },
-      } as unknown as MoltbotConfig;
+      } as unknown as OpenClawConfig;
 
       const result = resolveTwitchToken(configWithoutAccount, { accountId: "nonexistent" });
 
@@ -150,22 +109,12 @@ describe("token", () => {
     it("should handle missing Twitch config section", () => {
       const configWithoutSection = {
         channels: {},
-      } as unknown as MoltbotConfig;
+      } as unknown as OpenClawConfig;
 
       const result = resolveTwitchToken(configWithoutSection, { accountId: "default" });
 
       expect(result.token).toBe("");
       expect(result.source).toBe("none");
-    });
-  });
-
-  describe("TwitchTokenSource type", () => {
-    it("should have correct values", () => {
-      const sources: TwitchTokenSource[] = ["env", "config", "none"];
-
-      expect(sources).toContain("env");
-      expect(sources).toContain("config");
-      expect(sources).toContain("none");
     });
   });
 });

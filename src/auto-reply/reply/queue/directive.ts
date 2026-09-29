@@ -1,25 +1,28 @@
+import { parseStrictPositiveInteger } from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
+import type { QueueMode } from "../../../../packages/gateway-protocol/src/schema/logs-chat.js";
 import { parseDurationMs } from "../../../cli/parse-duration.js";
+import {
+  removeDirectiveSpan,
+  skipDirectiveArgPrefix,
+  takeDirectiveToken,
+} from "../directive-parsing.js";
 import { normalizeQueueDropPolicy, normalizeQueueMode } from "./normalize.js";
-import type { QueueDropPolicy, QueueMode } from "./types.js";
+import type { QueueDropPolicy } from "./types.js";
 
 function parseQueueDebounce(raw?: string): number | undefined {
-  if (!raw) return undefined;
+  if (!raw) {
+    return undefined;
+  }
   try {
     const parsed = parseDurationMs(raw.trim(), { defaultUnit: "ms" });
-    if (!parsed || parsed < 0) return undefined;
+    if (!parsed || parsed < 0) {
+      return undefined;
+    }
     return Math.round(parsed);
   } catch {
     return undefined;
   }
-}
-
-function parseQueueCap(raw?: string): number | undefined {
-  if (!raw) return undefined;
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return undefined;
-  const cap = Math.floor(num);
-  if (cap < 1) return undefined;
-  return cap;
 }
 
 function parseQueueDirectiveArgs(raw: string): {
@@ -35,13 +38,8 @@ function parseQueueDirectiveArgs(raw: string): {
   rawDrop?: string;
   hasOptions: boolean;
 } {
-  let i = 0;
-  const len = raw.length;
-  while (i < len && /\s/.test(raw[i])) i += 1;
-  if (raw[i] === ":") {
-    i += 1;
-    while (i < len && /\s/.test(raw[i])) i += 1;
-  }
+  let i = skipDirectiveArgPrefix(raw);
+  const argsStart = i;
   let consumed = i;
   let queueMode: QueueMode | undefined;
   let queueReset = false;
@@ -53,19 +51,16 @@ function parseQueueDirectiveArgs(raw: string): {
   let rawCap: string | undefined;
   let rawDrop: string | undefined;
   let hasOptions = false;
-  const takeToken = (): string | null => {
-    if (i >= len) return null;
-    const start = i;
-    while (i < len && !/\s/.test(raw[i])) i += 1;
-    if (start === i) return null;
-    const token = raw.slice(start, i);
-    while (i < len && /\s/.test(raw[i])) i += 1;
-    return token;
-  };
-  while (i < len) {
-    const token = takeToken();
-    if (!token) break;
-    const lowered = token.trim().toLowerCase();
+  while (i < raw.length) {
+    const { token, nextIndex } = takeDirectiveToken(raw, i);
+    i = nextIndex;
+    if (!token) {
+      break;
+    }
+    const lowered = normalizeOptionalLowercaseString(token);
+    if (!lowered) {
+      break;
+    }
     if (lowered === "default" || lowered === "reset" || lowered === "clear") {
       queueReset = true;
       consumed = i;
@@ -80,7 +75,7 @@ function parseQueueDirectiveArgs(raw: string): {
     }
     if (lowered.startsWith("cap:") || lowered.startsWith("cap=")) {
       rawCap = token.split(/[:=]/)[1] ?? "";
-      cap = parseQueueCap(rawCap);
+      cap = parseStrictPositiveInteger(rawCap);
       hasOptions = true;
       consumed = i;
       continue;
@@ -99,7 +94,10 @@ function parseQueueDirectiveArgs(raw: string): {
       consumed = i;
       continue;
     }
-    // Stop at first unrecognized token.
+    if (consumed === argsStart && !queueReset && !hasOptions) {
+      rawMode = token;
+      consumed = i;
+    }
     break;
   }
   return {
@@ -117,56 +115,34 @@ function parseQueueDirectiveArgs(raw: string): {
   };
 }
 
-export function extractQueueDirective(body?: string): {
+/** Extracts and removes a `/queue` directive from message text. */
+export function extractQueueDirective(rawBody?: string): Omit<
+  ReturnType<typeof parseQueueDirectiveArgs>,
+  "consumed"
+> & {
   cleaned: string;
-  queueMode?: QueueMode;
-  queueReset: boolean;
-  rawMode?: string;
   hasDirective: boolean;
-  debounceMs?: number;
-  cap?: number;
-  dropPolicy?: QueueDropPolicy;
-  rawDebounce?: string;
-  rawCap?: string;
-  rawDrop?: string;
-  hasOptions: boolean;
 } {
-  if (!body) {
-    return {
-      cleaned: "",
-      hasDirective: false,
-      queueReset: false,
-      hasOptions: false,
-    };
-  }
-  const re = /(?:^|\s)\/queue(?=$|\s|:)/i;
+  const body = rawBody ?? "";
+  const re = /(?<!\S)\/queue(?=$|\s|:)/i;
   const match = re.exec(body);
   if (!match) {
     return {
-      cleaned: body.trim(),
+      cleaned: body,
       hasDirective: false,
       queueReset: false,
       hasOptions: false,
     };
   }
-  const start = match.index + match[0].indexOf("/queue");
+  const start = match.index;
   const argsStart = start + "/queue".length;
   const args = body.slice(argsStart);
-  const parsed = parseQueueDirectiveArgs(args);
-  const cleanedRaw = `${body.slice(0, start)} ${body.slice(argsStart + parsed.consumed)}`;
-  const cleaned = cleanedRaw.replace(/\s+/g, " ").trim();
+  const { consumed, ...parsed } = parseQueueDirectiveArgs(args);
+  // Remove only the directive and consumed options; leave the rest as agent input.
+  const cleaned = removeDirectiveSpan(body, start, argsStart + consumed);
   return {
     cleaned,
-    queueMode: parsed.queueMode,
-    queueReset: parsed.queueReset,
-    rawMode: parsed.rawMode,
-    debounceMs: parsed.debounceMs,
-    cap: parsed.cap,
-    dropPolicy: parsed.dropPolicy,
-    rawDebounce: parsed.rawDebounce,
-    rawCap: parsed.rawCap,
-    rawDrop: parsed.rawDrop,
+    ...parsed,
     hasDirective: true,
-    hasOptions: parsed.hasOptions,
   };
 }

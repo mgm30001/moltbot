@@ -1,9 +1,6 @@
-export const LEGACY_PROJECT_NAME = "clawdbot" as const;
+// Product/package naming constants that bridge current OpenClaw manifests with
+// legacy Clawdbot keys still seen in older configs and packages.
+export const MANIFEST_KEY = "openclaw" as const;
 
-export const LEGACY_MANIFEST_KEY = LEGACY_PROJECT_NAME;
-
-export const LEGACY_PLUGIN_MANIFEST_FILENAME = `${LEGACY_PROJECT_NAME}.plugin.json` as const;
-
-export const LEGACY_CANVAS_HANDLER_NAME = `${LEGACY_PROJECT_NAME}CanvasA2UIAction` as const;
-
-export const LEGACY_MACOS_APP_SOURCES_DIR = "apps/macos/Sources/Clawdbot" as const;
+/** Manifest keys accepted only for legacy compatibility. */
+export const LEGACY_MANIFEST_KEYS = ["clawdbot"] as const;

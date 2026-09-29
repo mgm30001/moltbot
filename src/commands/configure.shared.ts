@@ -1,25 +1,36 @@
+// Shared prompt wrappers and section metadata for the configure wizard.
 import {
   confirm as clackConfirm,
   intro as clackIntro,
   outro as clackOutro,
+  password as clackPassword,
   select as clackSelect,
   text as clackText,
 } from "@clack/prompts";
+import { styleSelectParams } from "../../packages/terminal-core/src/prompt-select-styled-params.js";
+import {
+  stylePromptMessage,
+  stylePromptTitle,
+} from "../../packages/terminal-core/src/prompt-style.js";
 
-import { stylePromptHint, stylePromptMessage, stylePromptTitle } from "../terminal/prompt-style.js";
-
-export const CONFIGURE_WIZARD_SECTIONS = [
-  "workspace",
-  "model",
-  "web",
-  "gateway",
-  "daemon",
-  "channels",
-  "skills",
-  "health",
-] as const;
-
-export type WizardSection = (typeof CONFIGURE_WIZARD_SECTIONS)[number];
+/** Parse repeated `--section` values into known configure wizard sections and invalid entries. */
+export function parseConfigureWizardSections(raw: unknown): {
+  sections: WizardSection[];
+  invalid: string[];
+} {
+  const sections: WizardSection[] = [];
+  const invalid: string[] = [];
+  for (const value of Array.isArray(raw) ? raw : []) {
+    const section = String(value).trim();
+    const known = CONFIGURE_WIZARD_SECTIONS.find((candidate) => candidate === section);
+    if (known) {
+      sections.push(known);
+    } else {
+      invalid.push(section);
+    }
+  }
+  return { sections, invalid };
+}
 
 export type ChannelsWizardMode = "configure" | "remove";
 
@@ -28,14 +39,10 @@ export type ConfigureWizardParams = {
   sections?: WizardSection[];
 };
 
-export const CONFIGURE_SECTION_OPTIONS: Array<{
-  value: WizardSection;
-  label: string;
-  hint: string;
-}> = [
+export const CONFIGURE_SECTION_OPTIONS = [
   { value: "workspace", label: "Workspace", hint: "Set workspace + sessions" },
   { value: "model", label: "Model", hint: "Pick provider + credentials" },
-  { value: "web", label: "Web tools", hint: "Configure Brave search + fetch" },
+  { value: "web", label: "Web tools", hint: "Configure web search (Perplexity/Brave) + fetch" },
   { value: "gateway", label: "Gateway", hint: "Port, bind, auth, tailscale" },
   {
     value: "daemon",
@@ -47,31 +54,45 @@ export const CONFIGURE_SECTION_OPTIONS: Array<{
     label: "Channels",
     hint: "Link WhatsApp/Telegram/etc and defaults",
   },
+  { value: "plugins", label: "Plugins", hint: "Configure plugin settings (sandbox, tools, etc.)" },
   { value: "skills", label: "Skills", hint: "Install/enable workspace skills" },
   {
     value: "health",
     label: "Health check",
     hint: "Run gateway + channel checks",
   },
-];
+] as const;
 
+export type WizardSection = (typeof CONFIGURE_SECTION_OPTIONS)[number]["value"];
+export const CONFIGURE_WIZARD_SECTIONS = CONFIGURE_SECTION_OPTIONS.map((option) => option.value);
+
+/** Styled configure wizard intro wrapper. */
 export const intro = (message: string) => clackIntro(stylePromptTitle(message) ?? message);
+/** Styled configure wizard outro wrapper. */
 export const outro = (message: string) => clackOutro(stylePromptTitle(message) ?? message);
-export const text = (params: Parameters<typeof clackText>[0]) =>
+/** Styled text prompt wrapper. */
+export const text = (params: Parameters<typeof clackText>[0]): ReturnType<typeof clackText> =>
   clackText({
     ...params,
     message: stylePromptMessage(params.message),
   });
-export const confirm = (params: Parameters<typeof clackConfirm>[0]) =>
+/** Styled password prompt wrapper. Echoes bullets so secrets never appear in cleartext. */
+export const password = (
+  params: Parameters<typeof clackPassword>[0],
+): ReturnType<typeof clackPassword> =>
+  clackPassword({
+    ...params,
+    message: stylePromptMessage(params.message),
+  });
+/** Styled confirm prompt wrapper. */
+export const confirm = (
+  params: Parameters<typeof clackConfirm>[0],
+): ReturnType<typeof clackConfirm> =>
   clackConfirm({
     ...params,
     message: stylePromptMessage(params.message),
   });
-export const select = <T>(params: Parameters<typeof clackSelect<T>>[0]) =>
-  clackSelect({
-    ...params,
-    message: stylePromptMessage(params.message),
-    options: params.options.map((opt) =>
-      opt.hint === undefined ? opt : { ...opt, hint: stylePromptHint(opt.hint) },
-    ),
-  });
+/** Styled select prompt wrapper that also normalizes option hints. */
+export const select = <T>(
+  params: Parameters<typeof clackSelect<T>>[0],
+): ReturnType<typeof clackSelect<T>> => clackSelect(styleSelectParams(params));

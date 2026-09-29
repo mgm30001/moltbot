@@ -1,678 +1,1022 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-
-import type { UpdateRunResult } from "../infra/update-runner.js";
-
-const confirm = vi.fn();
-const select = vi.fn();
-const spinner = vi.fn(() => ({ start: vi.fn(), stop: vi.fn() }));
-const isCancel = (value: unknown) => value === "cancel";
-
-vi.mock("@clack/prompts", () => ({
+import { CANCEL_SYMBOL } from "@clack/core";
+import { Command } from "commander";
+import { describe, expect, it, vi } from "vitest";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { applyDevUpdateTargetEnv } from "../infra/update-dev-target.js";
+import { cleanupStaleManagedServiceUpdateHandoffs } from "../infra/update-managed-service-handoff-cleanup.js";
+import type { UpdateRunResult } from "../infra/update-runner-types.js";
+import { withEnvAsync } from "../test-utils/env.js";
+import { createCommandResult as commandResult } from "../test-utils/npm-spec-install-test-helpers.js";
+import { withConsoleLogsRoutedToStderrForJson } from "./json-output-mode.js";
+import {
+  commandCalls,
+  expectNoSideEffects,
+  expectPackageInstallSpec,
+  getLogOutput,
+  lastNpmPluginUpdateCall,
+  lastReplaceConfigCall,
+  lastWriteJsonCall,
+  packageInstallCommandCall,
+  requireValue,
+  spawnCall,
+  syncPluginCall,
+  freshRestartCalls,
+  gatewayCommandCall,
+  gatewayHealthCall,
+  getErrorOutput,
+  expectUpdateCallChannel,
+} from "./update-cli-assertions.test-support.js";
+import { createUpdateCliFixture } from "./update-cli-fixture.test-support.js";
+import {
+  checkShellCompletionStatus,
   confirm,
+  installCompletion,
+  launchdUpdateCleanupMocks,
+  pathExists,
+  readPackageVersion,
+  runtimeCapture,
   select,
-  isCancel,
-  spinner,
-}));
+  sourceRuntimeCompletion,
+  syncPluginsForUpdateChannel,
+  updateNpmInstalledPlugins,
+  gatewayFixturePid,
+  restartHealthTestControl,
+  serviceLoaded,
+  serviceRestart,
+  serviceStart,
+  serviceStop,
+  triageCommand,
+} from "./update-cli-mocks.test-support.js";
+import {
+  checkUpdateStatus,
+  defaultRuntime,
+  devTargetRefusalCases,
+  ExitError,
+  invokeUpdateCli,
+  listUpdateRuns,
+  makeOkUpdateResult,
+  mutateConfigFileWithRetry,
+  readConfigFileSnapshot,
+  readSourceConfigBestEffort,
+  registerUpdateCli,
+  replaceConfigFile,
+  resolveExtendedStablePackage,
+  resolveGitInstallDir,
+  resolveUpdateInstallIdentity,
+  resolveUpdateInstallKind,
+  runCommandWithTimeout,
+  runDaemonInstall,
+  runDaemonRestart,
+  runExec,
+  runUpdateFailureTriage,
+  updateCliShared,
+  updateCommand,
+  updateGitCheckout,
+  updateStatusCommand,
+  updateWizardCommand,
+  doctorCommand,
+  mockGitUpdateAfterMutation,
+  resolveGatewayInstallEntrypoint,
+  resolveOpenClawPackageRoot,
+  resolveOpenClawPackageRootSync,
+} from "./update-cli-modules.test-support.js";
+import {
+  mockUnbuiltRecoveryFixture,
+  recoveryVerificationStep,
+  recoveryVersionMismatch,
+} from "./update-cli/update-cli-failure-recovery.test-support.js";
+import {
+  writeOpenClawPackageFixture,
+  writeJsonFixture,
+} from "./update-cli/update-cli-package.test-support.js";
 
-// Mock the update-runner module
-vi.mock("../infra/update-runner.js", () => ({
-  runGatewayUpdate: vi.fn(),
-}));
-
-vi.mock("../infra/moltbot-root.js", () => ({
-  resolveMoltbotPackageRoot: vi.fn(),
-}));
-
-vi.mock("../config/config.js", () => ({
-  readConfigFileSnapshot: vi.fn(),
-  writeConfigFile: vi.fn(),
-}));
-
-vi.mock("../infra/update-check.js", async () => {
-  const actual = await vi.importActual<typeof import("../infra/update-check.js")>(
-    "../infra/update-check.js",
-  );
-  return {
-    ...actual,
-    checkUpdateStatus: vi.fn(),
-    fetchNpmTagVersion: vi.fn(),
-    resolveNpmChannelTag: vi.fn(),
-  };
-});
-
-vi.mock("../process/exec.js", () => ({
-  runCommandWithTimeout: vi.fn(),
-}));
-
-// Mock doctor (heavy module; should not run in unit tests)
-vi.mock("../commands/doctor.js", () => ({
-  doctorCommand: vi.fn(),
-}));
-// Mock the daemon-cli module
-vi.mock("./daemon-cli.js", () => ({
-  runDaemonRestart: vi.fn(),
-}));
-
-// Mock the runtime
-vi.mock("../runtime.js", () => ({
-  defaultRuntime: {
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: vi.fn(),
-  },
-}));
+await vi.hoisted(() => import("./update-cli-mocks.test-support.js"));
 
 describe("update-cli", () => {
-  const baseSnapshot = {
-    valid: true,
-    config: {},
-    issues: [],
-  } as const;
+  const {
+    baseSnapshot,
+    configSnapshot,
+    createCaseDir,
+    mockCurrentProcessFreshDoctor,
+    mockFileBackedPathExists,
+    mockNpmGlobalCommands,
+    mockPackageInstallAtCaseDir,
+    mockPackageInstallStatus,
+    setTty,
+    setupNonInteractiveDowngrade,
+    setupInstalledPackageAtNodeModules,
+    runRestartFallbackScenario,
+    tempDirs,
+    initializeExistingUpdateProfile,
+    mockGatewayHealth,
+    mockGatewayInstallFailure,
+    mockOwnedGitService,
+    mockRunningManagedGateway,
+    primeServiceCommand,
+    profileStateDir,
+    setStdoutTty,
+    setupNpmUpdatedRootRefresh,
+    setupUpdatedRootRefresh,
+    tempDirsToCleanup,
+  } = createUpdateCliFixture();
 
-  const setTty = (value: boolean | undefined) => {
-    Object.defineProperty(process.stdin, "isTTY", {
-      value,
-      configurable: true,
+  it("disarms legacy launchd updater jobs before refusing mutating updates in Nix mode", async () => {
+    await withEnvAsync({ OPENCLAW_NIX_MODE: "1" }, async () => {
+      await expect(updateCommand({ yes: true })).rejects.toThrow("OPENCLAW_NIX_MODE=1");
     });
-  };
 
-  const setStdoutTty = (value: boolean | undefined) => {
-    Object.defineProperty(process.stdout, "isTTY", {
-      value,
-      configurable: true,
-    });
-  };
-
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    const { resolveMoltbotPackageRoot } = await import("../infra/moltbot-root.js");
-    const { readConfigFileSnapshot } = await import("../config/config.js");
-    const { checkUpdateStatus, fetchNpmTagVersion, resolveNpmChannelTag } =
-      await import("../infra/update-check.js");
-    const { runCommandWithTimeout } = await import("../process/exec.js");
-    vi.mocked(resolveMoltbotPackageRoot).mockResolvedValue(process.cwd());
-    vi.mocked(readConfigFileSnapshot).mockResolvedValue(baseSnapshot);
-    vi.mocked(fetchNpmTagVersion).mockResolvedValue({
-      tag: "latest",
-      version: "9999.0.0",
-    });
-    vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-      tag: "latest",
-      version: "9999.0.0",
-    });
-    vi.mocked(checkUpdateStatus).mockResolvedValue({
-      root: "/test/path",
-      installKind: "git",
-      packageManager: "pnpm",
-      git: {
-        root: "/test/path",
-        sha: "abcdef1234567890",
-        tag: "v1.2.3",
-        branch: "main",
-        upstream: "origin/main",
-        dirty: false,
-        ahead: 0,
-        behind: 0,
-        fetchOk: true,
-      },
-      deps: {
-        manager: "pnpm",
-        status: "ok",
-        lockfilePath: "/test/path/pnpm-lock.yaml",
-        markerPath: "/test/path/node_modules",
-      },
-      registry: {
-        latestVersion: "1.2.3",
-      },
-    });
-    vi.mocked(runCommandWithTimeout).mockResolvedValue({
-      stdout: "",
-      stderr: "",
-      code: 0,
-      signal: null,
-      killed: false,
-    });
-    setTty(false);
-    setStdoutTty(false);
+    expect(launchdUpdateCleanupMocks.disableCurrentOpenClawUpdateLaunchdJob).toHaveBeenCalledOnce();
+    expectNoSideEffects(updateGitCheckout, replaceConfigFile, updateNpmInstalledPlugins);
   });
 
-  it("exports updateCommand and registerUpdateCli", async () => {
-    const { updateCommand, registerUpdateCli, updateWizardCommand } =
-      await import("./update-cli.js");
-    expect(typeof updateCommand).toBe("function");
-    expect(typeof registerUpdateCli).toBe("function");
-    expect(typeof updateWizardCommand).toBe("function");
-  }, 20_000);
+  it("delegates mutating updates when an external supervisor owns gateway lifecycle", async () => {
+    await withEnvAsync({ OPENCLAW_SUPERVISOR_MODE: "external" }, async () => {
+      await invokeUpdateCli({ yes: true });
+    });
 
-  it("updateCommand runs update and outputs result", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      root: "/test/path",
-      before: { sha: "abc123", version: "1.0.0" },
-      after: { sha: "def456", version: "1.0.1" },
-      steps: [
-        {
-          name: "git fetch",
-          command: "git fetch",
-          cwd: "/test/path",
-          durationMs: 100,
-          exitCode: 0,
-        },
-      ],
-      durationMs: 500,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-
-    await updateCommand({ json: false });
-
-    expect(runGatewayUpdate).toHaveBeenCalled();
-    expect(defaultRuntime.log).toHaveBeenCalled();
+    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
+    expect(runtimeCapture.error).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "Use the external supervisor's update workflow so it can stop the gateway",
+      ),
+    );
+    expectNoSideEffects(
+      updateGitCheckout,
+      readConfigFileSnapshot,
+      replaceConfigFile,
+      updateNpmInstalledPlugins,
+    );
   });
 
-  it("updateStatusCommand prints table output", async () => {
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateStatusCommand } = await import("./update-cli.js");
+  it("logs friendly hint with manual refresh command when completion cache write times out", async () => {
+    const root = createCaseDir("openclaw-completion-timeout-msg");
+    pathExists.mockResolvedValue(true);
+    vi.mocked(runCommandWithTimeout).mockResolvedValueOnce(
+      commandResult({ code: 124, killed: true, termination: "timeout" }),
+    );
+    vi.mocked(runtimeCapture.log).mockClear();
 
+    await updateCliShared.tryWriteCompletionCache(root, false);
+
+    const logOutput = getLogOutput();
+    expect(logOutput).toContain("timed out after 30s");
+    expect(logOutput).toContain("openclaw completion --write-state");
+  });
+
+  it("keeps update completion refresh best-effort when profile install fails", async () => {
+    setTty(true);
+    checkShellCompletionStatus.mockResolvedValue({
+      shell: "zsh",
+      profileInstalled: true,
+      cacheExists: true,
+      cachePath: "/tmp/openclaw-completion.zsh",
+      usesSlowPattern: true,
+    });
+    installCompletion.mockRejectedValueOnce(new Error("EACCES: permission denied"));
+
+    await updateCommand({ yes: true, restart: false });
+
+    const logOutput = getLogOutput();
+    expect(logOutput).toContain("Shell completion refresh failed: EACCES: permission denied");
+    expect(defaultRuntime.exit).not.toHaveBeenCalledWith(1);
+  });
+
+  it.each([false])("honors --yes=%s for optional shell completion setup", async (yes) => {
+    setTty(true);
+    confirm.mockResolvedValue(true);
+
+    await updateCommand({ yes, restart: false });
+
+    expect(confirm).toHaveBeenCalledTimes(yes ? 0 : 1);
+    if (yes) {
+      expect(installCompletion).not.toHaveBeenCalled();
+    } else {
+      expect(installCompletion).toHaveBeenCalledWith("zsh", false, "openclaw");
+    }
+  });
+
+  it("renders update status as a table", async () => {
     await updateStatusCommand({ json: false });
-
-    const logs = vi.mocked(defaultRuntime.log).mock.calls.map((call) => call[0]);
-    expect(logs.join("\n")).toContain("Moltbot update status");
+    expect(getLogOutput()).toContain("OpenClaw update status");
+    expect(checkUpdateStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ useDetachedDevUpstream: false }),
+    );
   });
 
-  it("updateStatusCommand emits JSON", async () => {
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateStatusCommand } = await import("./update-cli.js");
+  it("renders update status when unrelated config validation would fail", async () => {
+    vi.mocked(readConfigFileSnapshot).mockResolvedValue({
+      ...baseSnapshot,
+      valid: false,
+      config: {} as OpenClawConfig,
+    });
+    vi.mocked(readSourceConfigBestEffort).mockResolvedValue({
+      update: { channel: "dev" },
+    } as OpenClawConfig);
 
     await updateStatusCommand({ json: true });
 
-    const last = vi.mocked(defaultRuntime.log).mock.calls.at(-1)?.[0];
-    expect(typeof last).toBe("string");
-    const parsed = JSON.parse(String(last));
-    expect(parsed.channel.value).toBe("stable");
-  });
-
-  it("defaults to dev channel for git installs when unset", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({});
-
-    const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-    expect(call?.channel).toBe("dev");
-  });
-
-  it("defaults to stable channel for package installs when unset", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "moltbot-update-"));
-    try {
-      await fs.writeFile(
-        path.join(tempDir, "package.json"),
-        JSON.stringify({ name: "moltbot", version: "1.0.0" }),
-        "utf-8",
-      );
-
-      const { resolveMoltbotPackageRoot } = await import("../infra/moltbot-root.js");
-      const { runGatewayUpdate } = await import("../infra/update-runner.js");
-      const { checkUpdateStatus } = await import("../infra/update-check.js");
-      const { updateCommand } = await import("./update-cli.js");
-
-      vi.mocked(resolveMoltbotPackageRoot).mockResolvedValue(tempDir);
-      vi.mocked(checkUpdateStatus).mockResolvedValue({
-        root: tempDir,
-        installKind: "package",
-        packageManager: "npm",
-        deps: {
-          manager: "npm",
-          status: "ok",
-          lockfilePath: null,
-          markerPath: null,
-        },
-      });
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
-        mode: "npm",
-        steps: [],
-        durationMs: 100,
-      });
-
-      await updateCommand({ yes: true });
-
-      const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-      expect(call?.channel).toBe("stable");
-      expect(call?.tag).toBe("latest");
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("uses stored beta channel when configured", async () => {
-    const { readConfigFileSnapshot } = await import("../config/config.js");
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    vi.mocked(readConfigFileSnapshot).mockResolvedValue({
-      ...baseSnapshot,
-      config: { update: { channel: "beta" } },
-    });
-    vi.mocked(runGatewayUpdate).mockResolvedValue({
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    });
-
-    await updateCommand({});
-
-    const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-    expect(call?.channel).toBe("beta");
-  });
-
-  it("falls back to latest when beta tag is older than release", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "moltbot-update-"));
-    try {
-      await fs.writeFile(
-        path.join(tempDir, "package.json"),
-        JSON.stringify({ name: "moltbot", version: "1.0.0" }),
-        "utf-8",
-      );
-
-      const { resolveMoltbotPackageRoot } = await import("../infra/moltbot-root.js");
-      const { readConfigFileSnapshot } = await import("../config/config.js");
-      const { resolveNpmChannelTag } = await import("../infra/update-check.js");
-      const { runGatewayUpdate } = await import("../infra/update-runner.js");
-      const { updateCommand } = await import("./update-cli.js");
-      const { checkUpdateStatus } = await import("../infra/update-check.js");
-
-      vi.mocked(resolveMoltbotPackageRoot).mockResolvedValue(tempDir);
-      vi.mocked(readConfigFileSnapshot).mockResolvedValue({
-        ...baseSnapshot,
-        config: { update: { channel: "beta" } },
-      });
-      vi.mocked(checkUpdateStatus).mockResolvedValue({
-        root: tempDir,
-        installKind: "package",
-        packageManager: "npm",
-        deps: {
-          manager: "npm",
-          status: "ok",
-          lockfilePath: null,
-          markerPath: null,
-        },
-      });
-      vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-        tag: "latest",
-        version: "1.2.3-1",
-      });
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
-        mode: "npm",
-        steps: [],
-        durationMs: 100,
-      });
-
-      await updateCommand({});
-
-      const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-      expect(call?.channel).toBe("beta");
-      expect(call?.tag).toBe("latest");
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("honors --tag override", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "moltbot-update-"));
-    try {
-      await fs.writeFile(
-        path.join(tempDir, "package.json"),
-        JSON.stringify({ name: "moltbot", version: "1.0.0" }),
-        "utf-8",
-      );
-
-      const { resolveMoltbotPackageRoot } = await import("../infra/moltbot-root.js");
-      const { runGatewayUpdate } = await import("../infra/update-runner.js");
-      const { updateCommand } = await import("./update-cli.js");
-
-      vi.mocked(resolveMoltbotPackageRoot).mockResolvedValue(tempDir);
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
-        mode: "npm",
-        steps: [],
-        durationMs: 100,
-      });
-
-      await updateCommand({ tag: "next" });
-
-      const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-      expect(call?.tag).toBe("next");
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("updateCommand outputs JSON when --json is set", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(defaultRuntime.log).mockClear();
-
-    await updateCommand({ json: true });
-
-    const logCalls = vi.mocked(defaultRuntime.log).mock.calls;
-    const jsonOutput = logCalls.find((call) => {
-      try {
-        JSON.parse(call[0] as string);
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    expect(jsonOutput).toBeDefined();
-  });
-
-  it("updateCommand exits with error on failure", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "error",
-      mode: "git",
-      reason: "rebase-failed",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    await updateCommand({});
-
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("updateCommand restarts daemon by default", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { runDaemonRestart } = await import("./daemon-cli.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(runDaemonRestart).mockResolvedValue(true);
-
-    await updateCommand({});
-
-    expect(runDaemonRestart).toHaveBeenCalled();
-  });
-
-  it("updateCommand skips restart when --no-restart is set", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { runDaemonRestart } = await import("./daemon-cli.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-
-    await updateCommand({ restart: false });
-
-    expect(runDaemonRestart).not.toHaveBeenCalled();
-  });
-
-  it("updateCommand skips success message when restart does not run", async () => {
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { runDaemonRestart } = await import("./daemon-cli.js");
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-    vi.mocked(runDaemonRestart).mockResolvedValue(false);
-    vi.mocked(defaultRuntime.log).mockClear();
-
-    await updateCommand({ restart: true });
-
-    const logLines = vi.mocked(defaultRuntime.log).mock.calls.map((call) => String(call[0]));
-    expect(logLines.some((line) => line.includes("Daemon restarted successfully."))).toBe(false);
-  });
-
-  it("updateCommand validates timeout option", async () => {
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    vi.mocked(defaultRuntime.error).mockClear();
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    await updateCommand({ timeout: "invalid" });
-
-    expect(defaultRuntime.error).toHaveBeenCalledWith(expect.stringContaining("timeout"));
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("persists update channel when --channel is set", async () => {
-    const { writeConfigFile } = await import("../config/config.js");
-    const { runGatewayUpdate } = await import("../infra/update-runner.js");
-    const { updateCommand } = await import("./update-cli.js");
-
-    const mockResult: UpdateRunResult = {
-      status: "ok",
-      mode: "git",
-      steps: [],
-      durationMs: 100,
-    };
-
-    vi.mocked(runGatewayUpdate).mockResolvedValue(mockResult);
-
-    await updateCommand({ channel: "beta" });
-
-    expect(writeConfigFile).toHaveBeenCalled();
-    const call = vi.mocked(writeConfigFile).mock.calls[0]?.[0] as {
-      update?: { channel?: string };
-    };
-    expect(call?.update?.channel).toBe("beta");
-  });
-
-  it("requires confirmation on downgrade when non-interactive", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "moltbot-update-"));
-    try {
-      setTty(false);
-      await fs.writeFile(
-        path.join(tempDir, "package.json"),
-        JSON.stringify({ name: "moltbot", version: "2.0.0" }),
-        "utf-8",
-      );
-
-      const { resolveMoltbotPackageRoot } = await import("../infra/moltbot-root.js");
-      const { resolveNpmChannelTag } = await import("../infra/update-check.js");
-      const { runGatewayUpdate } = await import("../infra/update-runner.js");
-      const { defaultRuntime } = await import("../runtime.js");
-      const { updateCommand } = await import("./update-cli.js");
-      const { checkUpdateStatus } = await import("../infra/update-check.js");
-
-      vi.mocked(resolveMoltbotPackageRoot).mockResolvedValue(tempDir);
-      vi.mocked(checkUpdateStatus).mockResolvedValue({
-        root: tempDir,
-        installKind: "package",
-        packageManager: "npm",
-        deps: {
-          manager: "npm",
-          status: "ok",
-          lockfilePath: null,
-          markerPath: null,
-        },
-      });
-      vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-        tag: "latest",
-        version: "0.0.1",
-      });
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
-        mode: "npm",
-        steps: [],
-        durationMs: 100,
-      });
-      vi.mocked(defaultRuntime.error).mockClear();
-      vi.mocked(defaultRuntime.exit).mockClear();
-
-      await updateCommand({});
-
-      expect(defaultRuntime.error).toHaveBeenCalledWith(
-        expect.stringContaining("Downgrade confirmation required."),
-      );
-      expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("allows downgrade with --yes in non-interactive mode", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "moltbot-update-"));
-    try {
-      setTty(false);
-      await fs.writeFile(
-        path.join(tempDir, "package.json"),
-        JSON.stringify({ name: "moltbot", version: "2.0.0" }),
-        "utf-8",
-      );
-
-      const { resolveMoltbotPackageRoot } = await import("../infra/moltbot-root.js");
-      const { resolveNpmChannelTag } = await import("../infra/update-check.js");
-      const { runGatewayUpdate } = await import("../infra/update-runner.js");
-      const { defaultRuntime } = await import("../runtime.js");
-      const { updateCommand } = await import("./update-cli.js");
-      const { checkUpdateStatus } = await import("../infra/update-check.js");
-
-      vi.mocked(resolveMoltbotPackageRoot).mockResolvedValue(tempDir);
-      vi.mocked(checkUpdateStatus).mockResolvedValue({
-        root: tempDir,
-        installKind: "package",
-        packageManager: "npm",
-        deps: {
-          manager: "npm",
-          status: "ok",
-          lockfilePath: null,
-          markerPath: null,
-        },
-      });
-      vi.mocked(resolveNpmChannelTag).mockResolvedValue({
-        tag: "latest",
-        version: "0.0.1",
-      });
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
-        mode: "npm",
-        steps: [],
-        durationMs: 100,
-      });
-      vi.mocked(defaultRuntime.error).mockClear();
-      vi.mocked(defaultRuntime.exit).mockClear();
-
-      await updateCommand({ yes: true });
-
-      expect(defaultRuntime.error).not.toHaveBeenCalledWith(
-        expect.stringContaining("Downgrade confirmation required."),
-      );
-      expect(runGatewayUpdate).toHaveBeenCalled();
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
-  });
-
-  it("updateWizardCommand requires a TTY", async () => {
-    const { defaultRuntime } = await import("../runtime.js");
-    const { updateWizardCommand } = await import("./update-cli.js");
-
-    setTty(false);
-    vi.mocked(defaultRuntime.error).mockClear();
-    vi.mocked(defaultRuntime.exit).mockClear();
-
-    await updateWizardCommand({});
-
-    expect(defaultRuntime.error).toHaveBeenCalledWith(
-      expect.stringContaining("Update wizard requires a TTY"),
+    const last = requireValue(lastWriteJsonCall(), "update status JSON output");
+    const parsed = last as Record<string, unknown>;
+    const channel = parsed.channel as { value?: unknown; config?: unknown };
+    expect(channel.value).toBe("dev");
+    expect(channel.config).toBe("dev");
+    expect(checkUpdateStatus).toHaveBeenCalledWith(
+      expect.objectContaining({ useDetachedDevUpstream: true }),
     );
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
   });
 
-  it("updateWizardCommand offers dev checkout and forwards selections", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "moltbot-update-wizard-"));
-    const previousGitDir = process.env.CLAWDBOT_GIT_DIR;
-    try {
+  it.each([
+    {
+      name: "one-off tag with stored dev",
+      installKind: "package",
+      storedChannel: "dev",
+      tag: "latest",
+      channel: undefined,
+    },
+    {
+      name: "explicit beta from Git",
+      installKind: "git",
+      storedChannel: undefined,
+      tag: undefined,
+      channel: "beta",
+    },
+  ] as const)(
+    "routes package updates for $name",
+    async ({ installKind, storedChannel, tag, channel }) => {
+      await mockPackageInstallAtCaseDir();
+      if (installKind === "git") {
+        vi.mocked(resolveUpdateInstallKind).mockResolvedValue("git");
+        vi.mocked(resolveUpdateInstallIdentity).mockResolvedValue({ installKind: "git" });
+      }
+      if (storedChannel) {
+        vi.mocked(readConfigFileSnapshot).mockResolvedValue(
+          configSnapshot({ update: { channel: storedChannel } }),
+        );
+      }
+      await updateCommand({ yes: true, tag, channel });
+      expectPackageInstallSpec("openclaw@9999.0.0");
+      if (channel) {
+        expect(replaceConfigFile).toHaveBeenCalledTimes(1);
+        expect(lastReplaceConfigCall()?.nextConfig?.update?.channel).toBe(channel);
+      }
+    },
+  );
+
+  it("installs the verified exact package and persists an explicit extended-stable channel", async () => {
+    await mockPackageInstallAtCaseDir();
+    readPackageVersion.mockResolvedValueOnce("1.0.0").mockResolvedValue("2026.6.33");
+
+    await updateCommand({ channel: "extended-stable", yes: true, restart: false });
+
+    expect(resolveExtendedStablePackage).toHaveBeenCalledWith({
+      installKind: "package",
+      timeoutMs: undefined,
+      packageName: "openclaw",
+    });
+    expectPackageInstallSpec("openclaw@2026.6.33");
+    expect(lastReplaceConfigCall()?.nextConfig?.update?.channel).toBe("extended-stable");
+    expect(syncPluginCall()?.channel).toBe("extended-stable");
+    expect(syncPluginCall()?.coreVersion).toBe("2026.6.33");
+    expect(lastNpmPluginUpdateCall()?.updateChannel).toBe("extended-stable");
+    expect(lastNpmPluginUpdateCall()?.coreVersion).toBe("2026.6.33");
+  });
+
+  it.each([{ name: "stored", explicit: false }])(
+    "rejects --tag for an $name extended-stable channel",
+    async ({ explicit }) => {
+      await mockPackageInstallAtCaseDir();
+      if (!explicit) {
+        const config = { update: { channel: "extended-stable" } } as OpenClawConfig;
+        vi.mocked(readConfigFileSnapshot).mockResolvedValue(configSnapshot(config));
+      }
+
+      await expect(
+        updateCommand({
+          ...(explicit ? { channel: "extended-stable" as const } : {}),
+          tag: "latest",
+          yes: true,
+        }),
+      ).rejects.toEqual(new ExitError(1));
+
+      expect(resolveExtendedStablePackage).not.toHaveBeenCalled();
+      expect(packageInstallCommandCall()?.[0]).toBeUndefined();
+      expectNoSideEffects(
+        replaceConfigFile,
+        launchdUpdateCleanupMocks.disableCurrentOpenClawUpdateLaunchdJob,
+      );
+      expect(defaultRuntime.exit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects extended-stable Git updates before handoff, conversion, or config mutation", async () => {
+    await expect(updateCommand({ channel: "extended-stable", yes: true })).rejects.toEqual(
+      new ExitError(1),
+    );
+
+    expectNoSideEffects(
+      resolveExtendedStablePackage,
+      updateGitCheckout,
+      replaceConfigFile,
+      launchdUpdateCleanupMocks.disableCurrentOpenClawUpdateLaunchdJob,
+    );
+    expect(commandCalls().every(([argv]) => argv[0] === "git" && argv.includes("rev-parse"))).toBe(
+      true,
+    );
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: "update command invalid timeout",
+      argv: ["update", "--timeout", "invalid"],
+      requireTty: false,
+      expectedError: "--timeout must be a positive integer (seconds)",
+    },
+    {
+      name: "update status command invalid timeout",
+      argv: ["update", "status", "--timeout", "invalid"],
+      requireTty: false,
+      expectedError: "--timeout must be a positive integer (seconds)",
+    },
+    {
+      name: "update repair invalid timeout",
+      argv: ["update", "repair", "--timeout", "invalid"],
+      requireTty: false,
+      expectedError: "--timeout must be a positive integer (seconds)",
+    },
+    {
+      name: "update wizard requires a TTY",
+      argv: ["update", "wizard"],
+      requireTty: false,
+      expectedError:
+        "Update wizard requires a TTY. Use `openclaw update --channel <stable|extended-stable|beta|dev>` instead.",
+    },
+  ] as const)(
+    "validates update command invocation errors: $name",
+    async ({ argv, requireTty, expectedError }) => {
+      setTty(requireTty);
+      vi.mocked(defaultRuntime.error).mockClear();
+      vi.mocked(defaultRuntime.exit).mockClear();
+      const runsBefore = listUpdateRuns();
+      const program = new Command();
+      registerUpdateCli(program);
+
+      await program.parseAsync([...argv], { from: "user" });
+
+      expect(vi.mocked(defaultRuntime.error).mock.calls).toEqual([[expectedError]]);
+      expect(vi.mocked(defaultRuntime.exit).mock.calls).toEqual([[1]]);
+      expect(listUpdateRuns()).toEqual(runsBefore);
+      expectNoSideEffects(
+        readConfigFileSnapshot,
+        cleanupStaleManagedServiceUpdateHandoffs,
+        runDaemonInstall,
+        runDaemonRestart,
+      );
+    },
+  );
+
+  it.each(["wizard"])(
+    "routes an invalid %s timeout to the outer JSON error owner",
+    async (command) => {
       setTty(true);
-      process.env.CLAWDBOT_GIT_DIR = tempDir;
+      const previousArgv = process.argv;
+      process.argv = ["node", "openclaw", "update", "--json", command, "--timeout", "invalid"];
+      const program = new Command();
+      registerUpdateCli(program);
+      const runsBefore = listUpdateRuns();
+      try {
+        await expect(
+          withConsoleLogsRoutedToStderrForJson(process.argv, () =>
+            program.parseAsync(process.argv),
+          ),
+        ).rejects.toThrow("--timeout must be a positive integer (seconds)");
+      } finally {
+        process.argv = previousArgv;
+      }
 
-      const { checkUpdateStatus } = await import("../infra/update-check.js");
-      const { runGatewayUpdate } = await import("../infra/update-runner.js");
-      const { updateWizardCommand } = await import("./update-cli.js");
+      expect(listUpdateRuns()).toEqual(runsBefore);
+      expectNoSideEffects(
+        defaultRuntime.error,
+        defaultRuntime.exit,
+        defaultRuntime.writeJson,
+        readConfigFileSnapshot,
+        cleanupStaleManagedServiceUpdateHandoffs,
+        runDaemonInstall,
+        runDaemonRestart,
+      );
+    },
+  );
 
-      vi.mocked(checkUpdateStatus).mockResolvedValue({
-        root: "/test/path",
-        installKind: "package",
-        packageManager: "npm",
-        deps: {
-          manager: "npm",
-          status: "ok",
-          lockfilePath: null,
-          markerPath: null,
-        },
+  it.each([
+    {
+      name: "requires confirmation without --yes",
+      options: {},
+      shouldExit: true,
+      shouldRunPackageUpdate: false,
+    },
+    {
+      name: "allows downgrade with --yes",
+      options: { yes: true },
+      shouldExit: false,
+      shouldRunPackageUpdate: true,
+    },
+  ])("$name in non-interactive mode", async ({ options, shouldExit, shouldRunPackageUpdate }) => {
+    const root = await setupNonInteractiveDowngrade();
+    const runsBefore = listUpdateRuns();
+    if (shouldRunPackageUpdate) {
+      mockCurrentProcessFreshDoctor({ packageRoot: root, postCoreResumeAttempt: false });
+    }
+    if (shouldExit) {
+      await expect(updateCommand(options)).rejects.toEqual(new ExitError(1));
+      expect(listUpdateRuns()).toEqual(runsBefore);
+      await expect(fs.stat(`${profileStateDir()}.update-captures`)).rejects.toMatchObject({
+        code: "ENOENT",
       });
-      select.mockResolvedValue("dev");
-      confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-      vi.mocked(runGatewayUpdate).mockResolvedValue({
-        status: "ok",
+      expectNoSideEffects(
+        replaceConfigFile,
+        mutateConfigFileWithRetry,
+        runDaemonInstall,
+        runDaemonRestart,
+      );
+    } else {
+      await updateCommand(options);
+    }
+    expect(getLogOutput().includes("Downgrade confirmation required.")).toBe(shouldExit);
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+    expect(updateGitCheckout).not.toHaveBeenCalled();
+    expect(
+      vi
+        .mocked(runCommandWithTimeout)
+        .mock.calls.some(
+          (call) => Array.isArray(call[0]) && call[0][0] === "npm" && call[0][1] === "i",
+        ),
+    ).toBe(shouldRunPackageUpdate);
+  });
+
+  it.each(["channel", "restart"])(
+    "cancels the wizard at %s without inspecting update freshness",
+    async (prompt) => {
+      setTty(true);
+      if (prompt === "channel") {
+        select.mockResolvedValue(CANCEL_SYMBOL);
+      } else {
+        confirm.mockResolvedValue(CANCEL_SYMBOL);
+      }
+      vi.mocked(checkUpdateStatus).mockRejectedValue(new Error("Freshness inspection unavailable"));
+
+      await updateWizardCommand();
+
+      expect(select).toHaveBeenCalledWith(expect.objectContaining({ message: "Update channel" }));
+      expect(defaultRuntime.log).toHaveBeenCalledWith(expect.stringContaining("Update cancelled."));
+      expect(updateGitCheckout).not.toHaveBeenCalled();
+      expect(sourceRuntimeCompletion).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["before"])(
+    "update wizard forwards explicit consent %s the subcommand",
+    async (position) => {
+      const root = await fs.realpath(tempDirs.make("openclaw-update-wizard-"));
+      const tempDir = path.join(root, "openclaw");
+      const nodeModules = path.join(root, "prefix", "lib", "node_modules");
+      const packageRoot = path.join(nodeModules, "openclaw");
+      const sha = "a".repeat(40);
+      await writeOpenClawPackageFixture(packageRoot, "2026.4.10", { inventory: true });
+      mockPackageInstallStatus(packageRoot);
+      mockFileBackedPathExists();
+      mockNpmGlobalCommands(
+        nodeModules,
+        async (argv) => {
+          if (argv[0] === "git" && argv[1] === "clone") {
+            const stagingDir = requireValue(argv.at(-1), "clone destination");
+            await writeOpenClawPackageFixture(stagingDir, "2026.8.1", { git: true });
+            return commandResult();
+          }
+          return undefined;
+        },
+        tempDir,
+      );
+      vi.spyOn(updateCliShared, "tryWriteCompletionCache").mockResolvedValueOnce("completed");
+      await withEnvAsync({ OPENCLAW_GIT_DIR: tempDir }, async () => {
+        setTty(true);
+        select.mockResolvedValue("dev");
+        confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+        vi.mocked(updateGitCheckout).mockImplementation(async ({ opts: options }) => {
+          await writeOpenClawPackageFixture(tempDir, "2026.8.1", { git: true, builtSha: sha });
+          await options.prepareGitExposure?.(tempDir, sha, undefined);
+          await options.validateCandidate(tempDir);
+          await requireValue(options.beforeGitMutation, "Git mutation admission")({});
+          return makeOkUpdateResult({
+            root: tempDir,
+            after: { sha, version: "2026.8.1" },
+          });
+        });
+        const runFixtureExec = requireValue(
+          vi.mocked(runExec).getMockImplementation(),
+          "exec fixture",
+        );
+        vi.mocked(runExec).mockImplementation((file, args, options) => {
+          if (
+            args.length === 3 &&
+            args[0] === path.join(tempDir, "dist", "entry.js") &&
+            args[1] === "update" &&
+            args[2] === "--help"
+          ) {
+            return Promise.resolve({
+              stdout: new Command("update").option("--accept-capabilities").helpInformation(),
+              stderr: "",
+            });
+          }
+          return runFixtureExec(file, args, options);
+        });
+
+        const program = new Command();
+        program.exitOverride();
+        registerUpdateCli(program);
+        await program.parseAsync([
+          "node",
+          "openclaw",
+          "update",
+          ...(position === "before" ? ["--accept-capabilities"] : []),
+          "wizard",
+          ...(position === "after" ? ["--accept-capabilities"] : []),
+        ]);
+
+        expect(readConfigFileSnapshot).toHaveBeenCalledWith({ observe: false });
+        const call = vi.mocked(updateGitCheckout).mock.calls[0]?.[0];
+        expect(call?.opts.channel).toBe("dev");
+        await expect(fs.realpath(packageRoot)).resolves.toBe(tempDir);
+        expect(spawnCall()?.[1]).toEqual([
+          path.join(tempDir, "dist", "entry.js"),
+          "update",
+          "--no-restart",
+          "--accept-capabilities",
+          "--timeout",
+          "1800",
+        ]);
+        expectNoSideEffects(syncPluginsForUpdateChannel, updateNpmInstalledPlugins);
+        expect(defaultRuntime.exit).not.toHaveBeenCalledWith(1);
+      });
+    },
+  );
+
+  it.each([
+    {
+      name: "ref-only as detached",
+      env: { OPENCLAW_UPDATE_DEV_TARGET_REF: "frozen-sha" },
+      expected: { mode: "detached", ref: "frozen-sha" },
+    },
+    {
+      name: "versioned tracked target",
+      env: applyDevUpdateTargetEnv(
+        {},
+        { mode: "tracked", upstreamRef: "origin/main", upstreamSha: "frozen-sha" },
+      ),
+      expected: { mode: "tracked", upstreamRef: "origin/main", upstreamSha: "frozen-sha" },
+    },
+  ])("maps the internal dev target environment $name", async ({ env, expected }) => {
+    await withEnvAsync(env, async () => {
+      await updateCommand({ channel: "dev", yes: true, restart: false });
+    });
+
+    expect(vi.mocked(updateGitCheckout).mock.calls[0]?.[0]?.opts).toEqual(
+      expect.objectContaining({ devTarget: expected }),
+    );
+  });
+
+  it.each([devTargetRefusalCases[0], devTargetRefusalCases[4]])(
+    "rejects a %s dev target before running the update",
+    async (_name, value, inferred, json) => {
+      const diagnostic =
+        "Invalid internal OPENCLAW_UPDATE_DEV_TARGET_REF contract; expected a plain Git ref or a supported tracked-target encoding.";
+      await withEnvAsync({ OPENCLAW_UPDATE_DEV_TARGET_REF: value }, async () => {
+        const command = invokeUpdateCli({
+          channel: inferred ? undefined : "dev",
+          json,
+          yes: true,
+          restart: false,
+        });
+        if (inferred) {
+          await expect(command).rejects.toEqual(new ExitError(1));
+        } else {
+          await command;
+        }
+      });
+
+      expect(defaultRuntime.error).toHaveBeenCalledExactlyOnceWith(diagnostic);
+      if (!inferred) {
+        expect(getLogOutput()).not.toContain(diagnostic);
+      }
+      expect(vi.mocked(defaultRuntime.exit).mock.calls).toEqual(inferred ? [] : [[1]]);
+      expectNoSideEffects(
+        runUpdateFailureTriage,
+        cleanupStaleManagedServiceUpdateHandoffs,
+        updateGitCheckout,
+        replaceConfigFile,
+        mutateConfigFileWithRetry,
+        runDaemonInstall,
+        runDaemonRestart,
+        syncPluginsForUpdateChannel,
+        updateNpmInstalledPlugins,
+        launchdUpdateCleanupMocks.disableCurrentOpenClawUpdateLaunchdJob,
+      );
+      const runs = listUpdateRuns();
+      expect(runs).toHaveLength(inferred ? 1 : 0);
+      if (inferred && json) {
+        expect(defaultRuntime.writeJson).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            status: "error",
+            reason: "invalid-dev-target",
+            runId: runs[0]?.runId,
+            failedStep: expect.objectContaining({
+              name: "invalid-dev-target",
+              exitCode: 1,
+              stderrTail: diagnostic,
+              failureFacts: [
+                { check: "invalid-dev-target", code: "invalid-dev-target", message: diagnostic },
+              ],
+            }),
+            run: expect.objectContaining({
+              runId: runs[0]?.runId,
+              status: "failed",
+              phase: "finished",
+              reason: "invalid-dev-target",
+            }),
+          }),
+        );
+      } else {
+        expect(defaultRuntime.writeJson).not.toHaveBeenCalled();
+      }
+      if (inferred) {
+        expect(runs[0]).toMatchObject({
+          status: "failed",
+          phase: "finished",
+          reason: "invalid-dev-target",
+          origin: { nextAction: diagnostic },
+        });
+        expect(runs[0]?.steps).toContainEqual(
+          expect.objectContaining({ step: "invalid-dev-target", status: "failed", exitCode: 1 }),
+        );
+      }
+    },
+  );
+
+  it("uses ~/openclaw as the default dev checkout directory", async () => {
+    const homedirSpy = vi.spyOn(os, "homedir").mockReturnValue("/tmp/oc-home");
+    try {
+      await withEnvAsync(
+        {
+          HOME: undefined,
+          OPENCLAW_GIT_DIR: undefined,
+          OPENCLAW_HOME: undefined,
+          USERPROFILE: undefined,
+        },
+        async () => {
+          expect(resolveGitInstallDir()).toBe(path.posix.join("/tmp/oc-home", "openclaw"));
+        },
+      );
+    } finally {
+      homedirSpy.mockRestore();
+    }
+  });
+
+  it.each(["failure"] as const)(
+    "starts interactive update triage after cleanup and preserves update status after agent %s",
+    async (agentOutcome) => {
+      await mockUnbuiltRecoveryFixture();
+      setTty(true);
+      setStdoutTty(true);
+      const stateDir = profileStateDir("update-triage");
+      initializeExistingUpdateProfile({ ...process.env, OPENCLAW_STATE_DIR: stateDir });
+      tempDirsToCleanup.add(stateDir);
+      await fs.mkdir(stateDir, { recursive: true });
+      const target = {
+        stateDir,
+        configPath: path.join(stateDir, "openclaw.json"),
+        defaultWorkspaceDir: path.join(stateDir, "workspace"),
+      };
+      const operatorPath = `${path.join(stateDir, "coding-tools")}${path.delimiter}${process.env.PATH}`;
+      const operatorNodeOptions = "--max-old-space-size=1024";
+      await writeJsonFixture(target.configPath, baseSnapshot.config);
+      const update: UpdateRunResult = {
+        status: "error",
         mode: "git",
+        root: process.cwd(),
+        reason: "doctor-failed",
+        before: { version: "1.0.0" },
+        after: { version: "1.1.0" },
+        recovery: { serviceRestartSafe: false, reason: "state-migration-started" },
         steps: [],
         durationMs: 100,
+      };
+      mockRunningManagedGateway(["node", path.join(process.cwd(), "dist", "index.js"), "gateway"]);
+      mockOwnedGitService();
+      primeServiceCommand(
+        [process.execPath, path.join(process.cwd(), "dist", "index.js"), "gateway"],
+        {
+          PATH: "/usr/bin:/bin",
+          NODE_OPTIONS: "",
+          OPENCLAW_PROFILE: "update-triage",
+          OPENCLAW_STATE_DIR: target.stateDir,
+          OPENCLAW_CONFIG_PATH: target.configPath,
+          OPENCLAW_WORKSPACE_DIR: target.defaultWorkspaceDir,
+        },
+      );
+      mockGitUpdateAfterMutation(update);
+      let triageEnv: Record<string, string | undefined> | undefined;
+      const events: string[] = [];
+      triageCommand.mockImplementationOnce(async () => {
+        events.push("triage");
+        triageEnv = {
+          updateInProgress: process.env.OPENCLAW_UPDATE_IN_PROGRESS,
+          stateDir: process.env.OPENCLAW_STATE_DIR,
+          configPath: process.env.OPENCLAW_CONFIG_PATH,
+          defaultWorkspaceDir: process.env.OPENCLAW_WORKSPACE_DIR,
+          path: process.env.PATH,
+          nodeOptions: process.env.NODE_OPTIONS,
+        };
+        if (agentOutcome === "failure") {
+          throw new ExitError(2);
+        }
       });
 
-      await updateWizardCommand({});
+      await withEnvAsync(
+        {
+          OPENCLAW_PROFILE: "update-triage",
+          OPENCLAW_STATE_DIR: target.stateDir,
+          OPENCLAW_CONFIG_PATH: target.configPath,
+          OPENCLAW_WORKSPACE_DIR: target.defaultWorkspaceDir,
+          OPENCLAW_UPDATE_IN_PROGRESS: undefined,
+          PATH: operatorPath,
+          NODE_OPTIONS: operatorNodeOptions,
+        },
+        async () => {
+          await expect(
+            updateCommand({}).catch((error: unknown) => {
+              events.push("exit");
+              throw error;
+            }),
+          ).rejects.toEqual(new ExitError(1));
+          expect(process.env.OPENCLAW_UPDATE_IN_PROGRESS).toBeUndefined();
+        },
+      );
 
-      const call = vi.mocked(runGatewayUpdate).mock.calls[0]?.[0];
-      expect(call?.channel).toBe("dev");
-    } finally {
-      process.env.CLAWDBOT_GIT_DIR = previousGitDir;
-      await fs.rm(tempDir, { recursive: true, force: true });
-    }
+      expect(triageCommand).toHaveBeenCalledOnce();
+      expect(triageEnv).toEqual({
+        updateInProgress: undefined,
+        ...target,
+        path: operatorPath,
+        nodeOptions: operatorNodeOptions,
+      });
+      expect(triageCommand.mock.calls[0]?.[1]).toMatchObject({
+        recovery: {
+          target,
+          updateFailure: {
+            result: {
+              status: "error",
+              mode: "git",
+              root: process.cwd(),
+              reason: "doctor-failed",
+              before: update.before,
+              after: update.after,
+              recovery: update.recovery,
+              steps: [recoveryVerificationStep([recoveryVersionMismatch])],
+            },
+          },
+        },
+      });
+      expect(serviceStop, `${getLogOutput()}\n${getErrorOutput()}`).toHaveBeenCalledOnce();
+      expect(defaultRuntime.exit).not.toHaveBeenCalled();
+      expect(events).toEqual(["triage", "exit"]);
+    },
+  );
+
+  it.each(["error", "skipped"] as const)("explains edited files (%s)", async (status) => {
+    vi.mocked(defaultRuntime.log).mockClear();
+    vi.mocked(defaultRuntime.error).mockClear();
+    vi.mocked(defaultRuntime.exit).mockClear();
+    vi.mocked(updateGitCheckout).mockResolvedValue({
+      status,
+      mode: "git",
+      reason: "dirty",
+      steps: [],
+      durationMs: 100,
+    } satisfies UpdateRunResult);
+
+    await expect(updateCommand({ channel: "dev" })).rejects.toEqual(new ExitError(1));
+
+    const logs = getLogOutput();
+    expect(logs).toContain(`OpenClaw update ${status === "error" ? "failed" : "skipped"}: dirty.`);
+    expect(logs).toContain(
+      "Local changes prevented this update before installation. Your checkout was preserved.",
+    );
+    expect(logs).toContain("Commit your changes and retry, or run `openclaw triage` for help.");
+    expect(listUpdateRuns({ limit: 1 })[0]?.origin.nextAction).toContain(
+      "Commit your changes and retry",
+    );
+    expect(serviceStop).not.toHaveBeenCalled();
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+  });
+  it("reports activation failure when the updated CLI entrypoint is missing", async () => {
+    const root = await mockPackageInstallAtCaseDir();
+    mockRunningManagedGateway(["node", path.join(root, "dist", "index.js"), "gateway", "run"]);
+    vi.mocked(resolveGatewayInstallEntrypoint).mockReset().mockResolvedValue(undefined);
+    serviceLoaded.mockResolvedValue(true);
+    vi.mocked(runDaemonInstall).mockRejectedValueOnce(new Error("refresh failed"));
+
+    await expect(updateCommand({ yes: true })).rejects.toEqual(new ExitError(1));
+
+    expect(runDaemonInstall).not.toHaveBeenCalled();
+    expect(serviceStart).not.toHaveBeenCalled();
+    expect(freshRestartCalls().length).toBe(0);
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+  });
+
+  it.each([true])(
+    "tries the updated install restart when package service refresh fails (JSON: %s)",
+    async (json) => {
+      const { updatedRoot, updatedEntrypoint } = setupNpmUpdatedRootRefresh();
+      serviceLoaded.mockResolvedValue(true);
+      primeServiceCommand(["node", updatedEntrypoint, "gateway", "run"]);
+      mockGatewayInstallFailure(updatedEntrypoint, json ? "runtime warning" : undefined);
+      mockGatewayHealth("2026.4.24", "updated-gateway");
+
+      await updateCommand({ yes: true, json });
+
+      expect(gatewayCommandCall(updatedEntrypoint, "install")).toBeDefined();
+      const restartCall = gatewayCommandCall(updatedEntrypoint, "restart");
+      expect(restartCall?.[0].slice(4)).toEqual([
+        "--preserve-definition",
+        "--json",
+        "--update-executor",
+        "run",
+      ]);
+      expect(restartCall?.[1].cwd).toBe(updatedRoot);
+      expect(defaultRuntime.exit).not.toHaveBeenCalledWith(1);
+      if (json) {
+        expect(getErrorOutput()).toContain(
+          "SERVICE_DEFINITION_UNKNOWN: Service definition refresh failed; the previous definition was restored: Error: launchctl bootstrap failed",
+        );
+      } else {
+        expect(getLogOutput()).toContain("Gateway: restarted and verified.");
+      }
+    },
+  );
+
+  it("warns without restarting a stale same-version service when installation reconciliation fails", async () => {
+    const oldRoot = createCaseDir("openclaw-old-root");
+    const updatedRoot = createCaseDir("openclaw-updated-root");
+    const oldEntrypoint = path.join(oldRoot, "dist", "entry.js");
+    const updatedEntrypoint = path.join(updatedRoot, "dist", "entry.js");
+    setupUpdatedRootRefresh({
+      entrypoints: [oldEntrypoint, updatedEntrypoint],
+      targetVersion: "2026.4.24",
+      gatewayUpdateImpl: async () =>
+        makeOkUpdateResult({
+          mode: "npm",
+          root: updatedRoot,
+          before: { version: "2026.4.24" },
+          after: { version: "2026.4.24" },
+        }),
+    });
+    serviceLoaded.mockResolvedValue(true);
+    primeServiceCommand(["node", oldEntrypoint, "gateway", "run"]);
+    mockGatewayInstallFailure(updatedEntrypoint);
+    mockGatewayHealth("2026.4.24", "matching-old-service");
+
+    await updateCommand({ yes: true });
+
+    expect(gatewayCommandCall(updatedEntrypoint, "install")?.[0]).toContain("--force");
+    expect(gatewayCommandCall(updatedEntrypoint, "restart")).toBeUndefined();
+    expectNoSideEffects(serviceStop, serviceStart, serviceRestart);
+    expect(freshRestartCalls()).toHaveLength(0);
+    expect(getErrorOutput()).toContain(`Failed to reconcile gateway service with ${updatedRoot}`);
+    expect(defaultRuntime.exit).not.toHaveBeenCalledWith(1);
+  });
+
+  it("fails a JSON package update when fallback restart leaves the old gateway running", async () => {
+    const { updatedRoot, updatedEntrypoint } = setupNpmUpdatedRootRefresh();
+    serviceLoaded.mockResolvedValue(true);
+    mockGatewayHealth("2026.4.23", "old-gateway");
+
+    await expect(updateCommand({ yes: true, json: true, timeout: "123" })).rejects.toEqual(
+      new ExitError(1),
+    );
+
+    expectNoSideEffects(runDaemonRestart);
+    const restartCall = gatewayCommandCall(updatedEntrypoint, "restart");
+    expect(restartCall?.[0][0]).toContain("node");
+    expect(restartCall?.[0].slice(4)).toEqual([
+      "--preserve-definition",
+      "--json",
+      "--update-executor",
+      "run",
+    ]);
+    expect(restartCall?.[1].cwd).toBe(updatedRoot);
+    expect(restartCall?.[1].timeoutMs).toBe(123_000);
+    expect(gatewayHealthCall()).toMatchObject({ method: "health", scopes: ["operator.read"] });
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+    expect(lastWriteJsonCall()).toMatchObject({ status: "error", reason: "version-mismatch" });
+    expect(getErrorOutput()).toContain(
+      "Gateway version mismatch: expected 2026.4.24, running gateway reported 2026.4.23.",
+    );
+    expect(doctorCommand).not.toHaveBeenCalled();
+  });
+
+  it("shows the matching-version probe failure when a JSON package update restart stays unhealthy", async () => {
+    setupNpmUpdatedRootRefresh();
+    serviceLoaded.mockResolvedValue(true);
+    restartHealthTestControl.snapshot = {
+      runtime: { status: "running", pid: gatewayFixturePid },
+      portUsage: {
+        port: 18789,
+        status: "busy",
+        listeners: [{ pid: gatewayFixturePid, command: "openclaw-gateway" }],
+        hints: [],
+      },
+      healthy: false,
+      staleGatewayPids: [],
+      gatewayVersion: "2026.4.24",
+      expectedVersion: "2026.4.24",
+      probeError: "timeout",
+      waitOutcome: "timeout",
+      elapsedMs: 60_000,
+    };
+
+    await expect(updateCommand({ yes: true, json: true, timeout: "123" })).rejects.toEqual(
+      new ExitError(1),
+    );
+
+    expect(lastWriteJsonCall()).toMatchObject({
+      status: "error",
+      steps: expect.arrayContaining([
+        expect.objectContaining({ name: "gateway verification", exitCode: 1 }),
+      ]),
+    });
+    const diagnostics = getErrorOutput();
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+    expect(diagnostics).toContain("Gateway probe failed: timeout");
+    expect(diagnostics).toContain("Port 18789 is already in use.");
+    expect(diagnostics).not.toContain("Gateway version mismatch");
+  });
+  it("routes a stored dev channel on package installs to the existing Git checkout", async () => {
+    vi.mocked(readConfigFileSnapshot).mockResolvedValue(
+      configSnapshot({ update: { channel: "dev" } }),
+    );
+    const prefix = createCaseDir("openclaw-update-git-prefix");
+    const { nodeModules } = await setupInstalledPackageAtNodeModules(
+      path.join(prefix, "lib", "node_modules"),
+      "1.0.0",
+    );
+    const gitRoot = createCaseDir("openclaw-update-git");
+    const sha = "a".repeat(40);
+    await writeOpenClawPackageFixture(gitRoot, "2026.8.17", {
+      git: true,
+      builtSha: sha,
+      entrySource: "export {};\n",
+    });
+    const canonicalGitRoot = await fs.realpath(gitRoot);
+    vi.mocked(resolveUpdateInstallKind).mockImplementation(async (root) =>
+      root === canonicalGitRoot ? "git" : "package",
+    );
+    vi.mocked(resolveUpdateInstallIdentity).mockImplementation(async ({ root }) => ({
+      installKind: root === canonicalGitRoot ? "git" : "package",
+    }));
+    mockFileBackedPathExists();
+    mockNpmGlobalCommands(nodeModules, undefined, canonicalGitRoot);
+    mockGitUpdateAfterMutation(
+      makeOkUpdateResult({
+        mode: "git",
+        root: canonicalGitRoot,
+        after: { sha, version: "2026.8.17" },
+      }),
+    );
+    await withEnvAsync({ OPENCLAW_GIT_DIR: gitRoot }, () => updateCommand({ yes: true }));
+    expectUpdateCallChannel("dev");
+  });
+
+  it("uses the installed Git CLI when service env refresh cannot complete", async () => {
+    await runRestartFallbackScenario({ daemonInstall: "fail" });
+    expectNoSideEffects(runDaemonInstall, runDaemonRestart);
+  });
+  it("defaults to dev channel for git installs when unset", async () => {
+    const root = createCaseDir("openclaw-routing-legacy-git");
+    await writeOpenClawPackageFixture(root, "1.0.0", { git: true, entrySource: "export {};\n" });
+    mockFileBackedPathExists();
+    const canonicalRoot = await fs.realpath(root);
+    vi.mocked(resolveOpenClawPackageRoot).mockResolvedValue(canonicalRoot);
+    vi.mocked(resolveOpenClawPackageRootSync).mockReturnValue(canonicalRoot);
+    vi.mocked(resolveUpdateInstallKind).mockImplementation(async (target) => {
+      expect(target).toBe(canonicalRoot);
+      return "git";
+    });
+    vi.mocked(updateGitCheckout).mockResolvedValue(
+      makeOkUpdateResult({ mode: "git", root: canonicalRoot }),
+    );
+    await updateCommand({});
+    expectUpdateCallChannel("dev");
   });
 });

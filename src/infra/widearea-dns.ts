@@ -1,20 +1,86 @@
+// Stores and validates wide-area DNS discovery settings.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { replaceFileAtomicSync } from "@openclaw/fs-safe/atomic";
+import { expectDefined } from "@openclaw/normalization-core";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { CONFIG_DIR } from "../utils.js";
 
-import { CONFIG_DIR, ensureDir } from "../utils.js";
+const DNS_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const MAX_DNS_NAME_LENGTH = 253;
+const INVALID_DOMAIN_ERROR = "wide-area discovery domain must be a valid DNS name";
 
-export const WIDE_AREA_DISCOVERY_DOMAIN = "moltbot.internal.";
-export const WIDE_AREA_ZONE_FILENAME = "moltbot.internal.db";
+function normalizedDomainLabels(raw: string): string[] {
+  const trimmed = raw.trim();
+  const withoutTrailingDot = trimmed.endsWith(".") ? trimmed.slice(0, -1) : trimmed;
+  if (!withoutTrailingDot || withoutTrailingDot.length > MAX_DNS_NAME_LENGTH) {
+    throw new Error(INVALID_DOMAIN_ERROR);
+  }
 
-export function getWideAreaZonePath(): string {
-  return path.join(CONFIG_DIR, "dns", WIDE_AREA_ZONE_FILENAME);
+  const labels = withoutTrailingDot.split(".");
+  if (labels.some((label) => !DNS_LABEL_RE.test(label))) {
+    throw new Error(INVALID_DOMAIN_ERROR);
+  }
+  return labels;
+}
+
+export function normalizeWideAreaDomain(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const labels = normalizedDomainLabels(trimmed);
+  return `${labels.join(".")}.`;
+}
+
+export function resolveWideAreaDiscoveryDomain(params?: {
+  env?: NodeJS.ProcessEnv;
+  configDomain?: string | null;
+}): string | null {
+  const env = params?.env ?? process.env;
+  const candidate = params?.configDomain ?? env.OPENCLAW_WIDE_AREA_DOMAIN ?? null;
+  try {
+    return normalizeWideAreaDomain(candidate);
+  } catch {
+    return null;
+  }
+}
+
+function zoneFilenameForDomain(domain: string): string {
+  return `${normalizedDomainLabels(domain).join(".")}.db`;
+}
+
+function assertZonePathUnderDnsDir(zonePath: string, dnsDir: string): void {
+  const relativePath = path.relative(dnsDir, zonePath);
+  if (relativePath === "" || relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
+    throw new Error("wide-area discovery zone path must stay under DNS config directory");
+  }
+}
+
+export function getWideAreaZonePath(domain: string): string {
+  const dnsDir = path.resolve(CONFIG_DIR, "dns");
+  const zonePath = path.resolve(dnsDir, zoneFilenameForDomain(domain));
+  assertZonePathUnderDnsDir(zonePath, dnsDir);
+  return zonePath;
+}
+
+/** Durably replace the CoreDNS zone only after its complete sibling write succeeds. */
+export function replaceWideAreaZoneFile(zonePath: string, content: string): void {
+  replaceFileAtomicSync({
+    filePath: zonePath,
+    content,
+    dirMode: 0o700,
+    mode: 0o644,
+    preserveExistingMode: true,
+    syncTempFile: true,
+    syncParentDir: true,
+    tempPrefix: ".openclaw-dns-zone",
+  });
 }
 
 function dnsLabel(raw: string, fallback: string): string {
-  const normalized = raw
-    .trim()
-    .toLowerCase()
+  const normalized = normalizeLowercaseStringOrEmpty(raw)
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+/, "")
     .replace(/-+$/, "");
@@ -35,23 +101,26 @@ function formatYyyyMmDd(date: Date): string {
 }
 
 function nextSerial(existingSerial: number | null, now: Date): number {
-  const today = formatYyyyMmDd(now);
-  const base = Number.parseInt(`${today}01`, 10);
-  if (!existingSerial || !Number.isFinite(existingSerial)) return base;
-  const existing = String(existingSerial);
-  if (existing.startsWith(today)) return existingSerial + 1;
-  return base;
+  const base = Number.parseInt(`${formatYyyyMmDd(now)}01`, 10);
+  if (existingSerial === null || !Number.isFinite(existingSerial)) {
+    return base;
+  }
+  // RFC 1982 accepts only advances smaller than half the unsigned serial space.
+  const distance = (base - existingSerial) >>> 0;
+  return distance > 0 && distance < 0x80000000 ? base : (existingSerial + 1) >>> 0;
 }
 
 function extractSerial(zoneText: string): number | null {
   const match = zoneText.match(/^\s*@\s+IN\s+SOA\s+\S+\s+\S+\s+(\d+)\s+/m);
-  if (!match) return null;
-  const parsed = Number.parseInt(match[1], 10);
+  if (!match) {
+    return null;
+  }
+  const parsed = Number.parseInt(expectDefined(match[1], "widearea dns regex capture 1"), 10);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
 function extractContentHash(zoneText: string): string | null {
-  const match = zoneText.match(/^\s*;\s*moltbot-content-hash:\s*(\S+)\s*$/m);
+  const match = zoneText.match(/^\s*;\s*openclaw-content-hash:\s*(\S+)\s*$/m);
   return match?.[1] ?? null;
 }
 
@@ -66,12 +135,14 @@ function computeContentHash(body: string): string {
 }
 
 export type WideAreaGatewayZoneOpts = {
+  domain: string;
   gatewayPort: number;
   displayName: string;
   tailnetIPv4: string;
   tailnetIPv6?: string;
   gatewayTlsEnabled?: boolean;
   gatewayTlsFingerprintSha256?: string;
+  gatewayDirectReachable?: boolean;
   instanceLabel?: string;
   hostLabel?: string;
   tailnetDns?: string;
@@ -79,10 +150,13 @@ export type WideAreaGatewayZoneOpts = {
   cliPath?: string;
 };
 
-function renderZone(opts: WideAreaGatewayZoneOpts & { serial: number }): string {
-  const hostname = os.hostname().split(".")[0] ?? "moltbot";
-  const hostLabel = dnsLabel(opts.hostLabel ?? hostname, "moltbot");
-  const instanceLabel = dnsLabel(opts.instanceLabel ?? `${hostname}-gateway`, "moltbot-gw");
+export function renderWideAreaGatewayZoneText(
+  opts: WideAreaGatewayZoneOpts & { serial: number },
+): string {
+  const hostname = os.hostname().split(".")[0] ?? "openclaw";
+  const hostLabel = dnsLabel(opts.hostLabel ?? hostname, "openclaw");
+  const instanceLabel = dnsLabel(opts.instanceLabel ?? `${hostname}-gateway`, "openclaw-gw");
+  const domain = normalizeWideAreaDomain(opts.domain) ?? "local.";
 
   const txt = [
     `displayName=${opts.displayName.trim() || hostname}`,
@@ -96,6 +170,9 @@ function renderZone(opts: WideAreaGatewayZoneOpts & { serial: number }): string 
       txt.push(`gatewayTlsSha256=${opts.gatewayTlsFingerprintSha256}`);
     }
   }
+  if (opts.gatewayDirectReachable) {
+    txt.push(`gatewayDirectReachable=1`);
+  }
   if (opts.tailnetDns?.trim()) {
     txt.push(`tailnetDns=${opts.tailnetDns.trim()}`);
   }
@@ -108,7 +185,7 @@ function renderZone(opts: WideAreaGatewayZoneOpts & { serial: number }): string 
 
   const records: string[] = [];
 
-  records.push(`$ORIGIN ${WIDE_AREA_DISCOVERY_DOMAIN}`);
+  records.push(`$ORIGIN ${domain}`);
   records.push(`$TTL 60`);
   const soaLine = `@ IN SOA ns1 hostmaster ${opts.serial} 7200 3600 1209600 60`;
   records.push(soaLine);
@@ -119,9 +196,9 @@ function renderZone(opts: WideAreaGatewayZoneOpts & { serial: number }): string 
     records.push(`${hostLabel} IN AAAA ${opts.tailnetIPv6}`);
   }
 
-  records.push(`_moltbot-gw._tcp IN PTR ${instanceLabel}._moltbot-gw._tcp`);
-  records.push(`${instanceLabel}._moltbot-gw._tcp IN SRV 0 0 ${opts.gatewayPort} ${hostLabel}`);
-  records.push(`${instanceLabel}._moltbot-gw._tcp IN TXT ${txt.map(txtQuote).join(" ")}`);
+  records.push(`_openclaw-gw._tcp IN PTR ${instanceLabel}._openclaw-gw._tcp`);
+  records.push(`${instanceLabel}._openclaw-gw._tcp IN SRV 0 0 ${opts.gatewayPort} ${hostLabel}`);
+  records.push(`${instanceLabel}._openclaw-gw._tcp IN TXT ${txt.map(txtQuote).join(" ")}`);
 
   const contentBody = `${records.join("\n")}\n`;
   const hashBody = `${records
@@ -131,20 +208,18 @@ function renderZone(opts: WideAreaGatewayZoneOpts & { serial: number }): string 
     .join("\n")}\n`;
   const contentHash = computeContentHash(hashBody);
 
-  return `; moltbot-content-hash: ${contentHash}\n${contentBody}`;
-}
-
-export function renderWideAreaGatewayZoneText(
-  opts: WideAreaGatewayZoneOpts & { serial: number },
-): string {
-  return renderZone(opts);
+  return `; openclaw-content-hash: ${contentHash}\n${contentBody}`;
 }
 
 export async function writeWideAreaGatewayZone(
   opts: WideAreaGatewayZoneOpts,
 ): Promise<{ zonePath: string; changed: boolean }> {
-  const zonePath = getWideAreaZonePath();
-  await ensureDir(path.dirname(zonePath));
+  const domain = normalizeWideAreaDomain(opts.domain);
+  if (!domain) {
+    throw new Error("wide-area discovery domain is required");
+  }
+  const normalizedOpts = { ...opts, domain };
+  const zonePath = getWideAreaZonePath(domain);
 
   const existing = (() => {
     try {
@@ -154,7 +229,7 @@ export async function writeWideAreaGatewayZone(
     }
   })();
 
-  const nextNoSerial = renderWideAreaGatewayZoneText({ ...opts, serial: 0 });
+  const nextNoSerial = renderWideAreaGatewayZoneText({ ...normalizedOpts, serial: 0 });
   const nextHash = extractContentHash(nextNoSerial);
   const existingHash = existing ? extractContentHash(existing) : null;
 
@@ -164,7 +239,7 @@ export async function writeWideAreaGatewayZone(
 
   const existingSerial = existing ? extractSerial(existing) : null;
   const serial = nextSerial(existingSerial, new Date());
-  const next = renderWideAreaGatewayZoneText({ ...opts, serial });
-  fs.writeFileSync(zonePath, next, "utf-8");
+  const next = renderWideAreaGatewayZoneText({ ...normalizedOpts, serial });
+  replaceWideAreaZoneFile(zonePath, next);
   return { zonePath, changed: true };
 }

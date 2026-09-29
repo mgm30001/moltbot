@@ -1,7 +1,17 @@
 import AVFoundation
+import OpenClawKit
 import ReplayKit
 
 final class ScreenRecordService: @unchecked Sendable {
+    typealias CaptureHandler = @Sendable (CMSampleBuffer, RPSampleBufferType, Error?) -> Void
+    typealias CaptureCompletion = @Sendable (Error?) -> Void
+    typealias StartCaptureAction = @MainActor @Sendable (
+        Bool,
+        @escaping CaptureHandler,
+        @escaping CaptureCompletion)
+        -> Void
+    typealias StopCaptureAction = @MainActor @Sendable (@escaping CaptureCompletion) -> Void
+
     private struct UncheckedSendableBox<T>: @unchecked Sendable {
         let value: T
     }
@@ -11,16 +21,203 @@ final class ScreenRecordService: @unchecked Sendable {
         var writer: AVAssetWriter?
         var videoInput: AVAssetWriterInput?
         var audioInput: AVAssetWriterInput?
-        var started = false
         var sawVideo = false
         var lastVideoTime: CMTime?
         var handlerError: Error?
+        var acceptingSamples = true
 
         func withLock<T>(_ body: (CaptureState) -> T) -> T {
             self.lock.lock()
             defer { lock.unlock() }
             return body(self)
         }
+
+        func recordError(_ error: Error) {
+            self.withLock { state in
+                if state.handlerError == nil { state.handlerError = error }
+            }
+        }
+    }
+
+    /// Owns cancellation only until ReplayKit resolves startup. A cancelled
+    /// pending start keeps its caller's capture lease until both start and the
+    /// one matching stop resolve, so late capture cannot escape into a new owner.
+    private final class CaptureStartOperation: @unchecked Sendable {
+        private enum Phase {
+            case idle
+            case starting
+            case cancelling
+            case cancelled
+            case finished
+        }
+
+        private struct State {
+            var phase: Phase = .idle
+            var continuation: CheckedContinuation<Void, Error>?
+            var startResult: Result<Void, Error>?
+            var stopRequested = false
+            var stopCompleted = false
+        }
+
+        private let lock = NSLock()
+        private var state = State()
+        private let startAction: @MainActor @Sendable (@escaping CaptureCompletion) -> Void
+        private let stopAction: StopCaptureAction
+
+        init(
+            startAction: @escaping @MainActor @Sendable (@escaping CaptureCompletion) -> Void,
+            stopAction: @escaping StopCaptureAction)
+        {
+            self.startAction = startAction
+            self.stopAction = stopAction
+        }
+
+        @MainActor
+        func run() async throws {
+            try Task.checkCancellation()
+            try await withTaskCancellationHandler(operation: {
+                try await withCheckedThrowingContinuation { continuation in
+                    self.begin(continuation)
+                }
+            }, onCancel: {
+                self.cancel()
+            })
+        }
+
+        private func cancel() {
+            self.withLock { state in
+                switch state.phase {
+                case .idle:
+                    state.phase = .cancelled
+                case .starting:
+                    state.phase = .cancelling
+                case .cancelling, .cancelled, .finished:
+                    break
+                }
+            }
+        }
+
+        @MainActor
+        private func begin(_ continuation: CheckedContinuation<Void, Error>) {
+            let shouldStart = self.withLock { state -> Bool in
+                switch state.phase {
+                case .idle:
+                    state.phase = .starting
+                    state.continuation = continuation
+                    return true
+                case .cancelled:
+                    state.phase = .finished
+                    return false
+                case .starting, .cancelling, .finished:
+                    preconditionFailure("ReplayKit capture start operation can only run once")
+                }
+            }
+            guard shouldStart else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+
+            self.startAction { [weak self] error in
+                self?.captureDidStart(error: error)
+            }
+        }
+
+        private func captureDidStart(error: Error?) {
+            let result: Result<Void, Error> = error.map(Result.failure) ?? .success(())
+            var shouldStop = false
+            let completion = self.withLock { state -> (CheckedContinuation<Void, Error>, Result<Void, Error>)? in
+                switch state.phase {
+                case .starting:
+                    state.phase = .finished
+                    guard let continuation = state.continuation else { return nil }
+                    state.continuation = nil
+                    return (continuation, result)
+                case .cancelling:
+                    state.startResult = result
+                    if case .success = result, !state.stopRequested {
+                        state.stopRequested = true
+                        shouldStop = true
+                    }
+                    return Self.takeCancellationCompletionIfReady(state: &state)
+                case .idle, .cancelled, .finished:
+                    return nil
+                }
+            }
+            if shouldStop {
+                Task { @MainActor in self.requestStop() }
+            }
+            Self.resume(completion)
+        }
+
+        @MainActor
+        private func requestStop() {
+            self.stopAction { [weak self] _ in
+                self?.captureStopDidComplete()
+            }
+        }
+
+        private func captureStopDidComplete() {
+            let completion = self.withLock { state -> (CheckedContinuation<Void, Error>, Result<Void, Error>)? in
+                guard state.phase == .cancelling else { return nil }
+                state.stopCompleted = true
+                return Self.takeCancellationCompletionIfReady(state: &state)
+            }
+            Self.resume(completion)
+        }
+
+        private static func takeCancellationCompletionIfReady(
+            state: inout State) -> (CheckedContinuation<Void, Error>, Result<Void, Error>)?
+        {
+            guard state.phase == .cancelling,
+                  let startResult = state.startResult,
+                  let continuation = state.continuation
+            else { return nil }
+
+            let cleanupComplete: Bool = switch startResult {
+            case .success:
+                state.stopRequested && state.stopCompleted
+            case .failure:
+                true
+            }
+            guard cleanupComplete else { return nil }
+
+            state.phase = .finished
+            state.continuation = nil
+            return (continuation, .failure(CancellationError()))
+        }
+
+        private static func resume(
+            _ completion: (CheckedContinuation<Void, Error>, Result<Void, Error>)?)
+        {
+            guard let (continuation, result) = completion else { return }
+            continuation.resume(with: result)
+        }
+
+        private func withLock<T>(_ body: (inout State) -> T) -> T {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return body(&self.state)
+        }
+    }
+
+    private let startReplayKitCaptureAction: StartCaptureAction
+    private let stopReplayKitCaptureAction: StopCaptureAction
+    private let recordQueue: DispatchQueue
+
+    init(
+        recordQueue: DispatchQueue = DispatchQueue(label: "ai.openclawfoundation.app.screenrecord"),
+        startReplayKitCaptureAction: @escaping StartCaptureAction = { includeAudio, handler, completion in
+            let recorder = RPScreenRecorder.shared()
+            recorder.isMicrophoneEnabled = includeAudio
+            recorder.startCapture(handler: handler, completionHandler: completion)
+        },
+        stopReplayKitCaptureAction: @escaping StopCaptureAction = { completion in
+            RPScreenRecorder.shared().stopCapture { error in completion(error) }
+        })
+    {
+        self.recordQueue = recordQueue
+        self.startReplayKitCaptureAction = startReplayKitCaptureAction
+        self.stopReplayKitCaptureAction = stopReplayKitCaptureAction
     }
 
     enum ScreenRecordError: LocalizedError {
@@ -32,9 +229,7 @@ final class ScreenRecordService: @unchecked Sendable {
             switch self {
             case let .invalidScreenIndex(idx):
                 "Invalid screen index \(idx)"
-            case let .captureFailed(msg):
-                msg
-            case let .writeFailed(msg):
+            case let .captureFailed(msg), let .writeFailed(msg):
                 msg
             }
         }
@@ -55,15 +250,21 @@ final class ScreenRecordService: @unchecked Sendable {
             outPath: outPath)
 
         let state = CaptureState()
-        let recordQueue = DispatchQueue(label: "com.clawdbot.screenrecord")
-
-        try await self.startCapture(state: state, config: config, recordQueue: recordQueue)
-        try await Task.sleep(nanoseconds: UInt64(config.durationMs) * 1_000_000)
-        try await self.stopCapture()
-        try self.finalizeCapture(state: state)
-        try await self.finishWriting(state: state)
-
-        return config.outURL.path
+        do {
+            try await self.startCapture(state: state, config: config)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(config.durationMs) * 1_000_000)
+            } catch {
+                try? await self.stopCapture()
+                throw error
+            }
+            try await self.stopCapture()
+            try await self.finishCapture(state: state)
+            return config.outURL.path
+        } catch {
+            await self.discardCapture(state: state, outputURL: config.outURL)
+            throw error
+        }
     }
 
     private struct RecordConfig {
@@ -84,8 +285,8 @@ final class ScreenRecordService: @unchecked Sendable {
             throw ScreenRecordError.invalidScreenIndex(idx)
         }
 
-        let durationMs = Self.clampDurationMs(durationMs)
-        let fps = Self.clampFps(fps)
+        let durationMs = CaptureRateLimits.clampDurationMs(durationMs)
+        let fps = CaptureRateLimits.clampFps(fps, maxFps: 30)
         let fpsInt = Int32(fps.rounded())
         let fpsValue = Double(fpsInt)
         let includeAudio = includeAudio ?? true
@@ -105,58 +306,55 @@ final class ScreenRecordService: @unchecked Sendable {
             return URL(fileURLWithPath: outPath)
         }
         return FileManager().temporaryDirectory
-            .appendingPathComponent("moltbot-screen-record-\(UUID().uuidString).mp4")
+            .appendingPathComponent("openclaw-screen-record-\(UUID().uuidString).mp4")
     }
 
+    @MainActor
     private func startCapture(
         state: CaptureState,
-        config: RecordConfig,
-        recordQueue: DispatchQueue) async throws
+        config: RecordConfig) async throws
     {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let handler = self.makeCaptureHandler(
-                state: state,
-                config: config,
-                recordQueue: recordQueue)
-            let completion: @Sendable (Error?) -> Void = { error in
-                if let error { cont.resume(throwing: error) } else { cont.resume() }
-            }
-
-            Task { @MainActor in
-                startReplayKitCapture(
-                    includeAudio: config.includeAudio,
-                    handler: handler,
-                    completion: completion)
-            }
-        }
+        let handler = self.makeCaptureHandler(
+            state: state,
+            config: config)
+        let operation = CaptureStartOperation(
+            startAction: { completion in
+                self.startReplayKitCaptureAction(
+                    config.includeAudio,
+                    handler,
+                    completion)
+            },
+            stopAction: self.stopReplayKitCaptureAction)
+        try await operation.run()
     }
 
     private func makeCaptureHandler(
         state: CaptureState,
-        config: RecordConfig,
-        recordQueue: DispatchQueue) -> @Sendable (CMSampleBuffer, RPSampleBufferType, Error?) -> Void
+        config: RecordConfig) -> @Sendable (CMSampleBuffer, RPSampleBufferType, Error?) -> Void
     {
         { sample, type, error in
             let sampleBox = UncheckedSendableBox(value: sample)
             // ReplayKit can call the capture handler on a background queue.
-            // Serialize writes to avoid queue asserts.
-            recordQueue.async {
-                let sample = sampleBox.value
-                if let error {
-                    state.withLock { state in
-                        if state.handlerError == nil { state.handlerError = error }
+            // Enqueue under the state lock so closing capture forms a barrier:
+            // every accepted sample precedes finalization/discard, and none follow.
+            state.withLock { captureState in
+                guard captureState.acceptingSamples else { return }
+                self.recordQueue.async {
+                    let sample = sampleBox.value
+                    if let error {
+                        state.recordError(error)
+                        return
                     }
-                    return
-                }
-                guard CMSampleBufferDataIsReady(sample) else { return }
+                    guard CMSampleBufferDataIsReady(sample) else { return }
 
-                switch type {
-                case .video:
-                    self.handleVideoSample(sample, state: state, config: config)
-                case .audioApp, .audioMic:
-                    self.handleAudioSample(sample, state: state, includeAudio: config.includeAudio)
-                @unknown default:
-                    break
+                    switch type {
+                    case .video:
+                        self.handleVideoSample(sample, state: state, config: config)
+                    case .audioApp, .audioMic:
+                        self.handleAudioSample(sample, state: state, includeAudio: config.includeAudio)
+                    @unknown default:
+                        break
+                    }
                 }
             }
         }
@@ -175,15 +373,15 @@ final class ScreenRecordService: @unchecked Sendable {
             }
             return false
         }
-        if shouldSkip { return }
+        if shouldSkip {
+            return
+        }
 
         if state.withLock({ $0.writer == nil }) {
             self.prepareWriter(sample: sample, state: state, config: config, pts: pts)
         }
 
-        let vInput = state.withLock { $0.videoInput }
-        let isStarted = state.withLock { $0.started }
-        guard let vInput, isStarted else { return }
+        guard let vInput = state.withLock({ $0.videoInput }) else { return }
         if vInput.isReadyForMoreMediaData {
             if vInput.append(sample) {
                 state.withLock { state in
@@ -193,11 +391,7 @@ final class ScreenRecordService: @unchecked Sendable {
             } else {
                 let err = state.withLock { $0.writer?.error }
                 if let err {
-                    state.withLock { state in
-                        if state.handlerError == nil {
-                            state.handlerError = ScreenRecordError.writeFailed(err.localizedDescription)
-                        }
-                    }
+                    state.recordError(ScreenRecordError.writeFailed(err.localizedDescription))
                 }
             }
         }
@@ -210,11 +404,7 @@ final class ScreenRecordService: @unchecked Sendable {
         pts: CMTime)
     {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sample) else {
-            state.withLock { state in
-                if state.handlerError == nil {
-                    state.handlerError = ScreenRecordError.captureFailed("Missing image buffer")
-                }
-            }
+            state.recordError(ScreenRecordError.captureFailed("Missing image buffer"))
             return
         }
         let width = CVPixelBufferGetWidth(imageBuffer)
@@ -252,12 +442,9 @@ final class ScreenRecordService: @unchecked Sendable {
             state.withLock { state in
                 state.writer = writer
                 state.videoInput = vInput
-                state.started = true
             }
         } catch {
-            state.withLock { state in
-                if state.handlerError == nil { state.handlerError = error }
-            }
+            state.recordError(error)
         }
     }
 
@@ -266,95 +453,82 @@ final class ScreenRecordService: @unchecked Sendable {
         state: CaptureState,
         includeAudio: Bool)
     {
-        let aInput = state.withLock { $0.audioInput }
-        let isStarted = state.withLock { $0.started }
-        guard includeAudio, let aInput, isStarted else { return }
+        let (aInput, writer) = state.withLock { ($0.audioInput, $0.writer) }
+        guard includeAudio, let aInput, writer != nil else { return }
         if aInput.isReadyForMoreMediaData {
             _ = aInput.append(sample)
         }
     }
 
+    @MainActor
     private func stopCapture() async throws {
         let stopError = await withCheckedContinuation { cont in
-            Task { @MainActor in
-                stopReplayKitCapture { error in cont.resume(returning: error) }
+            self.stopReplayKitCaptureAction { error in
+                cont.resume(returning: error)
             }
         }
-        if let stopError { throw stopError }
+        if let stopError {
+            throw stopError
+        }
     }
 
-    private func finalizeCapture(state: CaptureState) throws {
-        if let handlerErrorSnapshot = state.withLock({ $0.handlerError }) {
-            throw handlerErrorSnapshot
-        }
-        let writerSnapshot = state.withLock { $0.writer }
-        let videoInputSnapshot = state.withLock { $0.videoInput }
-        let audioInputSnapshot = state.withLock { $0.audioInput }
-        let sawVideoSnapshot = state.withLock { $0.sawVideo }
-        guard let writerSnapshot, let videoInputSnapshot, sawVideoSnapshot else {
-            throw ScreenRecordError.captureFailed("No frames captured")
-        }
-
-        videoInputSnapshot.markAsFinished()
-        audioInputSnapshot?.markAsFinished()
-        _ = writerSnapshot
-    }
-
-    private func finishWriting(state: CaptureState) async throws {
-        guard let writerSnapshot = state.withLock({ $0.writer }) else {
-            throw ScreenRecordError.captureFailed("Missing writer")
-        }
-        let writerBox = UncheckedSendableBox(value: writerSnapshot)
+    private func finishCapture(state: CaptureState) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            writerBox.value.finishWriting {
-                let writer = writerBox.value
-                if let err = writer.error {
-                    cont.resume(throwing: ScreenRecordError.writeFailed(err.localizedDescription))
-                } else if writer.status != .completed {
-                    cont.resume(throwing: ScreenRecordError.writeFailed("Failed to finalize video"))
-                } else {
-                    cont.resume()
+            // ReplayKit has stopped, so finalization can queue behind every pending sample.
+            // AVAssetWriter requires all append calls to return before finishWriting starts.
+            state.withLock { captureState in
+                captureState.acceptingSamples = false
+                self.recordQueue.async {
+                    do {
+                        if let handlerError = state.withLock({ $0.handlerError }) {
+                            throw handlerError
+                        }
+                        let writer = state.withLock { $0.writer }
+                        let videoInput = state.withLock { $0.videoInput }
+                        let audioInput = state.withLock { $0.audioInput }
+                        let sawVideo = state.withLock { $0.sawVideo }
+                        guard let writer, let videoInput, sawVideo else {
+                            throw ScreenRecordError.captureFailed("No frames captured")
+                        }
+
+                        videoInput.markAsFinished()
+                        audioInput?.markAsFinished()
+                        let writerBox = UncheckedSendableBox(value: writer)
+                        writer.finishWriting {
+                            let writer = writerBox.value
+                            if let error = writer.error {
+                                cont.resume(throwing: ScreenRecordError.writeFailed(error.localizedDescription))
+                            } else if writer.status != .completed {
+                                cont.resume(throwing: ScreenRecordError.writeFailed("Failed to finalize video"))
+                            } else {
+                                cont.resume()
+                            }
+                        }
+                    } catch {
+                        cont.resume(throwing: error)
+                    }
                 }
             }
         }
     }
 
-    private nonisolated static func clampDurationMs(_ ms: Int?) -> Int {
-        let v = ms ?? 10000
-        return min(60000, max(250, v))
-    }
-
-    private nonisolated static func clampFps(_ fps: Double?) -> Double {
-        let v = fps ?? 10
-        if !v.isFinite { return 10 }
-        return min(30, max(1, v))
-    }
-}
-
-@MainActor
-private func startReplayKitCapture(
-    includeAudio: Bool,
-    handler: @escaping @Sendable (CMSampleBuffer, RPSampleBufferType, Error?) -> Void,
-    completion: @escaping @Sendable (Error?) -> Void)
-{
-    let recorder = RPScreenRecorder.shared()
-    recorder.isMicrophoneEnabled = includeAudio
-    recorder.startCapture(handler: handler, completionHandler: completion)
-}
-
-@MainActor
-private func stopReplayKitCapture(_ completion: @escaping @Sendable (Error?) -> Void) {
-    RPScreenRecorder.shared().stopCapture { error in completion(error) }
-}
-
-#if DEBUG
-extension ScreenRecordService {
-    nonisolated static func _test_clampDurationMs(_ ms: Int?) -> Int {
-        self.clampDurationMs(ms)
-    }
-
-    nonisolated static func _test_clampFps(_ fps: Double?) -> Double {
-        self.clampFps(fps)
+    private func discardCapture(state: CaptureState, outputURL: URL) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            state.withLock { captureState in
+                captureState.acceptingSamples = false
+                self.recordQueue.async {
+                    let writer = state.withLock { state -> AVAssetWriter? in
+                        let writer = state.writer
+                        state.writer = nil
+                        state.videoInput = nil
+                        state.audioInput = nil
+                        return writer
+                    }
+                    writer?.cancelWriting()
+                    try? FileManager.default.removeItem(at: outputURL)
+                    cont.resume()
+                }
+            }
+        }
     }
 }
-#endif

@@ -1,78 +1,96 @@
-import type { ChannelOnboardingAdapter } from "./onboarding-types.js";
+import type { OperatorScope } from "../../gateway/operator-scopes.js";
+import type { ChannelMessageAdapterShape } from "../message/types.js";
+import type { ChannelSetupPlugin } from "./setup-wizard-types.js";
 import type {
+  ChannelApprovalCapability,
   ChannelAuthAdapter,
   ChannelCommandAdapter,
   ChannelConfigAdapter,
+  ChannelConversationBindingSupport,
+  ChannelDoctorAdapter,
   ChannelDirectoryAdapter,
   ChannelResolverAdapter,
   ChannelElevatedAdapter,
   ChannelGatewayAdapter,
   ChannelGroupAdapter,
   ChannelHeartbeatAdapter,
+  ChannelLifecycleAdapter,
   ChannelOutboundAdapter,
   ChannelPairingAdapter,
+  ChannelSecretsAdapter,
   ChannelSecurityAdapter,
-  ChannelSetupAdapter,
   ChannelStatusAdapter,
+  ChannelAllowlistAdapter,
+  ChannelConfiguredBindingProvider,
 } from "./types.adapters.js";
+import type { ChannelConfigSchema } from "./types.config.js";
 import type {
   ChannelAgentTool,
   ChannelAgentToolFactory,
-  ChannelCapabilities,
-  ChannelId,
   ChannelAgentPromptAdapter,
   ChannelMentionAdapter,
   ChannelMessageActionAdapter,
   ChannelMessagingAdapter,
-  ChannelMeta,
   ChannelStreamingAdapter,
   ChannelThreadingAdapter,
 } from "./types.core.js";
 
-// Channel docking: implement this contract in src/channels/plugins/<id>.ts.
-// biome-ignore lint/suspicious/noExplicitAny: registry aggregates heterogeneous account types.
-export type ChannelConfigUiHint = {
-  label?: string;
-  help?: string;
-  advanced?: boolean;
-  sensitive?: boolean;
-  placeholder?: string;
-  itemTemplate?: unknown;
+type ChannelGatewayMethodDescriptor = {
+  name: string;
+  scope?: OperatorScope;
+  description?: string;
 };
 
-export type ChannelConfigSchema = {
-  schema: Record<string, unknown>;
-  uiHints?: Record<string, ChannelConfigUiHint>;
-};
-
-export type ChannelPlugin<ResolvedAccount = any> = {
-  id: ChannelId;
-  meta: ChannelMeta;
-  capabilities: ChannelCapabilities;
+/** Full capability contract for a native channel plugin. */
+// Omitted generic means "plugin with some account shape"; using unknown makes
+// callback parameters contravariant and rejects concrete plugin implementations.
+// oxlint-disable-next-line typescript/no-explicit-any
+export type ChannelPlugin<ResolvedAccount = any, Probe = unknown, Audit = unknown> = Omit<
+  ChannelSetupPlugin,
+  "config"
+> & {
   defaults?: {
     queue?: {
       debounceMs?: number;
     };
   };
-  reload?: { configPrefixes: string[]; noopPrefixes?: string[] };
-  // CLI onboarding wizard hooks for this channel.
-  onboarding?: ChannelOnboardingAdapter;
+  reload?: {
+    configPrefixes: string[];
+    /** Published dynamic reads; `*` matches one nonempty dotted config key. */
+    noopPrefixes?: string[];
+    /**
+     * Opt into restarting only the changed non-default named account.
+     * Set only when sibling account resolution and lifecycle state are isolated and
+     * account stop fully settles owned work. Shared, default, removed, or unresolved
+     * account changes still restart the whole channel.
+     */
+    accountScopedRestart?: boolean;
+  };
   config: ChannelConfigAdapter<ResolvedAccount>;
   configSchema?: ChannelConfigSchema;
-  setup?: ChannelSetupAdapter;
   pairing?: ChannelPairingAdapter;
   security?: ChannelSecurityAdapter<ResolvedAccount>;
   groups?: ChannelGroupAdapter;
   mentions?: ChannelMentionAdapter;
   outbound?: ChannelOutboundAdapter;
-  status?: ChannelStatusAdapter<ResolvedAccount>;
+  status?: ChannelStatusAdapter<ResolvedAccount, Probe, Audit>;
   gatewayMethods?: string[];
+  gatewayMethodDescriptors?: ChannelGatewayMethodDescriptor[];
   gateway?: ChannelGatewayAdapter<ResolvedAccount>;
+  // Login/logout and channel-auth only. Approval auth lives on approvalCapability.
   auth?: ChannelAuthAdapter;
+  approvalCapability?: ChannelApprovalCapability;
   elevated?: ChannelElevatedAdapter;
   commands?: ChannelCommandAdapter;
+  lifecycle?: ChannelLifecycleAdapter;
+  secrets?: ChannelSecretsAdapter;
+  allowlist?: ChannelAllowlistAdapter;
+  doctor?: ChannelDoctorAdapter;
+  bindings?: ChannelConfiguredBindingProvider;
+  conversationBindings?: ChannelConversationBindingSupport;
   streaming?: ChannelStreamingAdapter;
   threading?: ChannelThreadingAdapter;
+  message?: ChannelMessageAdapterShape;
   messaging?: ChannelMessagingAdapter;
   agentPrompt?: ChannelAgentPromptAdapter;
   directory?: ChannelDirectoryAdapter;
